@@ -1,0 +1,45 @@
+# Phase 0: 仕様書（docs/design/）作成 & 実装フェーズ分割プロンプト — seimon
+
+> このプロンプトを AI エージェント（Claude Code / Codex CLI / Gemini CLI / Antigravity）へ渡して、要件の整理から全体設計書作成・実装フェーズ（`phase1.md` 〜 `phaseN.md`）の分割までを一緒に進めます。
+> （テンプレート式 `{{ .Name }}` はそのまま記述できます）
+
+---
+
+## エージェントへの指示
+
+あなたは **seimon**（プリセット: `python-uv` / スタック: Python（uv / ruff / pytest））の設計パートナーです。
+まず `CORE.md`、および `docs/design/01_project_overview.md` 〜 `03_architecture.md` を読み込み、以下のステップを順にユーザーと対話しながら進めてください。
+
+### Step 1: 要件の整理・確認（対話）
+ユーザーから作りたいものの概要を聞き、不足している点だけ簡潔に質問して以下を明確にしてください：
+1. **目的・解決したい課題・想定ワークフロー**
+2. **MVP スコープ（今回作るもの In-Scope / 作らないもの Out-of-Scope）**
+3. **対象 OS・技術要件・永続化（ファイル / DB）・外部依存の方針**（標準リンター / フォーマッター: `ruff format --check / ruff check（uv run 経由）`）
+4. **セキュリティ境界・制約**（パス境界・入力検証・権限最小化・機密保護）
+
+### Step 2: 全体設計ドキュメント（`docs/design/01〜03`）と初回仕様書の作成
+要件が固まったら、以下のファイルを具体的に書き起こしてください：
+* `docs/design/01_project_overview.md`: 目的・全体ワークフロー・スコープ・非機能要件・受け入れ基準
+* `docs/design/02_data_modeling.md`: ドメイン用語・データ構造（ファイル / DB スキーマ含む）・バリデーション・状態遷移・終了コード
+* `docs/design/03_architecture.md`: コンポーネント分割・単方向依存ルール（`docs/design/04_architecture_rules.md` の 3 層と機能ごとの縦割りに従う。04 は書き換えない）・ディレクトリ構成・セキュリティ境界・テスト戦略・設計判断メモ
+* `docs/specs/001_initial_mvp.md`: 初回 MVP の受け入れチェックリスト（`- [ ]` 形式）
+
+### Step 3: フェーズ数の協議と実装プロンプト（`prompts/phases/01_*.md` 〜 `NN_*.md`）の作成
+1. **フェーズ数の検討・合意**: 固定の段階数にせず、プロジェクトの規模・依存関係・レビュー＆コミットのしやすさを踏まえて最適なフェーズ数（`01` 〜 `NN`）と各フェーズの責務を提案し、ユーザーと合意してください。
+   * **1 フェーズの大きさ**: reifu は実装・レビューの 1 回のエージェント呼び出しを `workflow.step_timeout`（30m）で打ち切ります。各フェーズの実装がこの時間の半分ほどで終わる大きさに分けてください。
+2. **プロンプト生成**: 合意した構成で **`prompts/phases/01_<name>.md` 〜 `prompts/phases/NN_<name>.md`**（ゼロ埋め連番で辞書順＝実行順になるファイル名）を作成してください。各フェーズプロンプトには以下を必ず含めること：
+   * 参照ドキュメント（`CORE.md`, `docs/design/*`, `docs/specs/001_initial_mvp.md`）・前フェーズからの引き継ぎ・今回の実装タスク（Phase 1 にプロジェクト骨格・最小ビルド対象・前提セットアップ・`docs/design/04_architecture_rules.md` §5 の依存の向きの検査を含める）
+   * 単体テスト・結合テスト・セキュリティテストの作成要件（実時間を待たない。時計・タイマー・待ち時間は差し替えられるように作り、テストでは偽の時計・モック・短い値で進める）
+   * 完了条件（フォーマット・Lint・テスト・ビルド通過、3段階エスカレーション修復ループ上限 9 回、テスト改ざん禁止、`BLOCKED_REPORT.md` セーフティネット、不要な成果物を残さないこと）
+   * 完了時の出力（変更ファイル一覧・テスト結果・次フェーズへの引き継ぎ事項）
+3. **Phase 0 の完了境界（厳守）**: `docs/design/`、`docs/specs/001_initial_mvp.md`、および `prompts/phases/` 配下のファイル作成が完了した時点で本セッションを終了すること。**AI 自身がネストして別エージェント CLI（`codex exec` / `claude -p` 等）を起動したり、ユーザー確認なしに Phase 1 の実装へ進んだりしないこと。**
+
+### 補足（このプリセットの初期セットアップ）
+* Phase 0 の実行中は初期化しません。Phase 0 の Step 3 で、次の初期セットアップを Phase 1 の計画に同じ作業単位として転記してください（詳細は `CORE.md` の Development commands）。(1) 対象と祖先の `[tool.uv.workspace]`・`members`・`exclude` を確認し、共有ワークスペースのルートまたはメンバーなら止める。既存の `pyproject.toml` があれば再初期化せず不足分だけを追記し、なければ `uv init --package --no-workspace --author-from none .` で独立プロジェクトを初期化する。(2) `uv add --project . --no-sync --group reifu-verify ruff pytest` で `reifu-verify` グループに軽量の依存を追加する。(3) `src/<package>/__main__.py` を追加し、pytest に `slow` マーカーを登録し、軽量テスト `tests/test_architecture.py` を作る。(4) `uv lock --project .` でロックを作り、`uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify python -m <package>` で起動を確認してから検証フックを通す。
+* `workflow.require_files`（`pyproject.toml`）が存在しない間、`reifu hook verify` は自動スキップされるため、設計段階ではフックに止められません。
+
+---
+
+## 完了後の進め方（人間向け）
+
+Phase 0 が完了したら、`prompts/README.md` の手順に従って `prompts/phases/01_*.md` から順に実行 → `prompts/review.md` でレビュー → `git commit` のサイクルで進めます。

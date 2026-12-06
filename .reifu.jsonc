@@ -1,0 +1,18 @@
+{
+  // Project settings managed by reifu (Single Source of Truth).
+  // Edit this file and run `reifu sync` to propagate changes to all agents.
+  "version": 1,
+  "project": {"name":"seimon","preset":"python-uv"},
+  "agents": {"targets":["claude","codex","gemini"],"create_missing":false,"gemini_context_file":"GEMINI.md"},
+  "links": {"mode":"copy","targets":[]},
+  "permissions": {
+    // Add project commands here or import additions with reifu sync --import.
+    "allow_commands": ["*"],
+    "deny_commands": ["reifu codex trust*","reifu trust*","reifu limits clear*","reifu gate approve*","reifu preset apply*","reifu update*","git push *","git push*","git reset --hard*","git clean*","git checkout -- *","git branch -D*","rm -rf *","Remove-Item*-Recurse*","rd /s*","rmdir /s*","del /s*"],
+    "deny_paths": ["/.env","/.env.*","/credentials.json","/token.json","/**/.env","/**/.env.*","/**/credentials.json","/**/token.json",".env","credentials.json","token.json"]
+  },
+  "sandbox": {"mode":"workspace-write","approval_policy":"never","network_access":true},
+  "hooks": {"verify_command":"reifu hook verify","verify_command_windows":"","verify_command_unix":""},
+  // Preset workflow: require_files / commands / verify_steps / gitignore.
+  "workflow": {"stack":"Python（uv / ruff / pytest）","linter":"ruff format --check / ruff check（uv run 経由）","setup_note":"Phase 0 の実行中は初期化しません。Phase 0 の Step 3 で、次の初期セットアップを Phase 1 の計画に同じ作業単位として転記してください（詳細は `CORE.md` の Development commands）。(1) 対象と祖先の `[tool.uv.workspace]`・`members`・`exclude` を確認し、共有ワークスペースのルートまたはメンバーなら止める。既存の `pyproject.toml` があれば再初期化せず不足分だけを追記し、なければ `uv init --package --no-workspace --author-from none .` で独立プロジェクトを初期化する。(2) `uv add --project . --no-sync --group reifu-verify ruff pytest` で `reifu-verify` グループに軽量の依存を追加する。(3) `src/<package>/__main__.py` を追加し、pytest に `slow` マーカーを登録し、軽量テスト `tests/test_architecture.py` を作る。(4) `uv lock --project .` でロックを作り、`uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify python -m <package>` で起動を確認してから検証フックを通す。","require_files":["pyproject.toml"],"commands":[{"step":"Setup","run":"uv lock --project ."},{"step":"Run","run":"uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify python -m <package>"},{"step":"Format","run":"uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify ruff format ."},{"step":"Lint","run":"uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify ruff check ."},{"step":"Test","run":"uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify pytest -m \"not slow\""},{"step":"Slow test","run":"uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify --extra slow pytest -m slow"}],"verify_steps":[["uv","run","--project",".","--no-env-file","--locked","--isolated","--no-default-groups","--group","reifu-verify","ruff","format","--check","."],["uv","run","--project",".","--no-env-file","--locked","--isolated","--no-default-groups","--group","reifu-verify","ruff","check","."],["uv","run","--project",".","--no-env-file","--locked","--isolated","--no-default-groups","--group","reifu-verify","pytest","-m","not slow"]],"gitignore":[".venv/","__pycache__/","*.py[cod]",".pytest_cache/",".ruff_cache/","*.egg-info/","dist/",".coverage","htmlcov/","credentials.json","token.json"],"step_timeout":"30m"}
+}
