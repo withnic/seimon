@@ -4,11 +4,13 @@ import math
 import re
 import unicodedata
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 from seimon.features.script.service import validate_language
 from seimon.features.training.model import (
     DEFAULT_CHECKPOINTS_RELPATH,
+    DEFAULT_EVAL_RATIO,
     DEFAULT_LORA_ADAPTER_RELPATH,
     DEFAULT_MERGED_MODEL_RELPATH,
     MAX_BASE_MODEL_LENGTH,
@@ -464,3 +466,141 @@ def build_training_plan(
         lora_adapter_relpath=clean_adapter,
         merged_model_relpath=clean_merged,
     )
+
+
+def estimate_training_steps(train_count: int, training: TrainingHyperparams) -> tuple[int, int]:
+    """Return (steps_per_epoch, total_steps) for the given train sample count."""
+    if isinstance(train_count, bool) or not isinstance(train_count, int) or train_count < 1:
+        raise ValidationError(f"train_count must be an integer >= 1, got {train_count!r}")
+    validated = validate_training_hyperparams(training)
+    effective_batch = validated.per_device_train_batch_size * validated.gradient_accumulation_steps
+    steps_per_epoch = max(1, math.ceil(train_count / effective_batch))
+    total_steps = steps_per_epoch * validated.num_train_epochs
+    return steps_per_epoch, total_steps
+
+
+TRAINING_PRESET_KEYS: tuple[str, ...] = ("auto", "tiny", "small", "medium", "large", "manual")
+
+_PRESET_PARAMS: dict[str, tuple[int, int, int, float, int]] = {
+    "tiny": (2, 1, 10, 2e-4, 50),
+    "small": (4, 1, 8, 1.5e-4, 50),
+    "medium": (4, 2, 5, 1e-4, 20),
+    "large": (4, 4, 3, 1e-4, 50),
+}
+
+
+def _select_auto_preset_key(train_count: int) -> str:
+    if train_count < 30:
+        return "tiny"
+    if train_count < 100:
+        return "small"
+    if train_count < 300:
+        return "medium"
+    return "large"
+
+
+def get_preset_hyperparams(
+    preset: str,
+    train_count: int,
+    base: TrainingHyperparams | None = None,
+) -> TrainingHyperparams:
+    """Resolve TrainingHyperparams for a named dataset-size preset."""
+    if isinstance(train_count, bool) or not isinstance(train_count, int) or train_count < 1:
+        raise ValidationError(f"train_count must be an integer >= 1, got {train_count!r}")
+    if not isinstance(preset, str) or preset not in TRAINING_PRESET_KEYS:
+        raise ValidationError(
+            f"Unknown training preset {preset!r} (expected one of {TRAINING_PRESET_KEYS})"
+        )
+
+    template = validate_training_hyperparams(base) if base is not None else TrainingHyperparams()
+    if preset == "manual":
+        return template
+
+    resolved_key = _select_auto_preset_key(train_count) if preset == "auto" else preset
+    batch_size, grad_accum, epochs, lr, max_warmup = _PRESET_PARAMS[resolved_key]
+    candidate = replace(
+        template,
+        learning_rate=lr,
+        num_train_epochs=epochs,
+        per_device_train_batch_size=batch_size,
+        gradient_accumulation_steps=grad_accum,
+        warmup_steps=0,
+    )
+    _, total_steps = estimate_training_steps(train_count, candidate)
+    warmup_steps = 0 if total_steps <= 2 else min(max_warmup, max(1, total_steps // 10))
+    return replace(candidate, warmup_steps=warmup_steps)
+
+
+def recommend_training_hyperparams(
+    train_count: int,
+    base: TrainingHyperparams | None = None,
+) -> TrainingHyperparams:
+    """Compute dataset-size-aware LoRA training hyperparameters so small datasets still learn."""
+    return get_preset_hyperparams("auto", train_count, base=base)
+
+
+def describe_dataset_size_advice(recorded_count: int) -> str:
+    """Return plain-language guidance on whether the recorded utterance count is enough."""
+    if recorded_count < MIN_DATASET_ROWS:
+        return "目安: 最低 2 件以上録音すると学習できます（実用には 100 発話以上がおすすめ）。"
+    if recorded_count < 30:
+        return (
+            f"データ量 ({recorded_count} 件): お試し・動作確認向けです。"
+            "精度改善を実感するには 100 発話以上がおすすめです。"
+        )
+    if recorded_count < 100:
+        return (
+            f"データ量 ({recorded_count} 件): 少量（苦手な単語や固有名詞の調整向け）。"
+            "はっきり差を出すには 100〜300 発話がおすすめです。"
+        )
+    if recorded_count < 300:
+        return (
+            f"データ量 ({recorded_count} 件): おすすめの実用ラインです"
+            "（声質・語彙の改善を実感しやすい量です）。"
+        )
+    return (
+        f"データ量 ({recorded_count} 件): 十分な大量データです"
+        "（声質・多様な言い回しをしっかり学習できます）。"
+    )
+
+
+def describe_preset_summary(
+    preset: str,
+    recorded_count: int,
+    *,
+    eval_ratio: float = DEFAULT_EVAL_RATIO,
+) -> str:
+    """Build a concise human-readable guide string for the selected training preset."""
+    if preset not in TRAINING_PRESET_KEYS:
+        raise ValidationError(
+            f"Unknown training preset {preset!r} (expected one of {TRAINING_PRESET_KEYS})"
+        )
+
+    advice = describe_dataset_size_advice(recorded_count)
+    if preset == "manual":
+        return f"手動設定: 上のエポック数・学習率を使用します。\n{advice}"
+
+    if recorded_count < MIN_DATASET_ROWS:
+        return f"録音済みが 2 件以上になると設定の詳細が表示されます。\n{advice}"
+
+    val_count = max(1, min(recorded_count - 1, round(recorded_count * eval_ratio)))
+    train_count = recorded_count - val_count
+    tuned = get_preset_hyperparams(preset, train_count)
+    _, total_steps = estimate_training_steps(train_count, tuned)
+    eff_batch = tuned.per_device_train_batch_size * tuned.gradient_accumulation_steps
+    prefix = "自動判定" if preset == "auto" else "選択設定"
+    return (
+        f"{prefix}: 学習 {train_count} 件 / 検証 {val_count} 件 → "
+        f"{tuned.num_train_epochs} エポック / 実効バッチ {eff_batch} / "
+        f"学習率 {tuned.learning_rate:g} / ウォームアップ {tuned.warmup_steps} 歩"
+        f"（計 {total_steps} ステップ）\n{advice}"
+    )
+
+
+def describe_auto_tune_summary(
+    recorded_count: int,
+    *,
+    eval_ratio: float = DEFAULT_EVAL_RATIO,
+) -> str:
+    """Backward-compatible wrapper returning the auto preset summary."""
+    return describe_preset_summary("auto", recorded_count, eval_ratio=eval_ratio)

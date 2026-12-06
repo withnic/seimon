@@ -358,6 +358,9 @@ def build_colab_notebook(options: ExportOptions) -> dict[str, Any]:
             "seimon-load-dataset",
             [
                 "import json",
+                "import os",
+                "",
+                'os.environ.setdefault("USE_HUB_KERNELS", "0")',
                 "from datasets import Audio, load_dataset",
                 "from transformers import WhisperProcessor",
                 "",
@@ -406,6 +409,9 @@ def build_colab_notebook(options: ExportOptions) -> dict[str, Any]:
             "seimon-train-lora",
             [
                 "from dataclasses import dataclass",
+                "import os",
+                "",
+                'os.environ.setdefault("USE_HUB_KERNELS", "0")',
                 "import torch",
                 "from peft import LoraConfig, get_peft_model",
                 "from transformers import (",

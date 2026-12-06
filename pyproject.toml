@@ -3,7 +3,7 @@ name = "seimon"
 version = "0.1.0"
 description = "Whisper LoRA voice dataset recorder and trainer"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.13"
 dependencies = [
     "numpy>=2.4.6",
     "sounddevice>=0.5.6",
@@ -52,3 +52,13 @@ reifu-verify = [
     "pytest>=9.2.0",
     "ruff>=0.17.6",
 ]
+
+[tool.uv.sources]
+torch = [
+  { index = "pytorch-cu128", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

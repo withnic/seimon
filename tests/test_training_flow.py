@@ -408,3 +408,29 @@ def test_training_infra_converts_oserror_to_validation_error(
     )
     assert code == 1
     assert "Error:" in err.getvalue()
+
+
+def test_ml_import_helpers_disable_remote_hub_kernels_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from types import SimpleNamespace
+
+    from seimon.features.evaluation.repository import _import_eval_ml_dependencies
+    from seimon.features.training.repository import _import_ml_dependencies
+
+    for name in ("torch", "transformers", "peft", "datasets", "soundfile"):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace())
+
+    monkeypatch.delenv("USE_HUB_KERNELS", raising=False)
+    _import_ml_dependencies()
+    assert os.environ.get("USE_HUB_KERNELS") == "0"
+
+    monkeypatch.delenv("USE_HUB_KERNELS", raising=False)
+    _import_eval_ml_dependencies()
+    assert os.environ.get("USE_HUB_KERNELS") == "0"
+
+    # Explicit user override is preserved
+    monkeypatch.setenv("USE_HUB_KERNELS", "1")
+    _import_ml_dependencies()
+    assert os.environ.get("USE_HUB_KERNELS") == "1"

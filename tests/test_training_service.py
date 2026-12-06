@@ -20,8 +20,14 @@ from seimon.features.training.model import (
 from seimon.features.training.service import (
     apply_train_config_overrides,
     build_training_plan,
+    describe_auto_tune_summary,
+    describe_dataset_size_advice,
+    describe_preset_summary,
+    estimate_training_steps,
+    get_preset_hyperparams,
     normalize_whisper_language,
     parse_train_config_dict,
+    recommend_training_hyperparams,
     resolve_precision_flags,
     validate_dataset_rows,
     validate_train_config,
@@ -244,3 +250,66 @@ def test_validate_dataset_rows_rejects_missing_split_or_invalid_entries() -> Non
                 DatasetRowSummary("audio/002.wav", "二", "validation"),
             ]
         )
+
+
+@pytest.mark.parametrize("train_count", [10, 45, 150, 600])
+def test_recommend_training_hyperparams_scales_steps_and_warmup_for_dataset_size(
+    train_count: int,
+) -> None:
+    tuned = recommend_training_hyperparams(train_count)
+    _, total_steps = estimate_training_steps(train_count, tuned)
+    assert total_steps >= 10
+    assert tuned.warmup_steps < total_steps
+    assert tuned.warmup_steps >= 1
+
+    # 45-sample small dataset avoids warmup > total_steps under-training trap
+    if train_count == 45:
+        assert tuned.num_train_epochs == 8
+        assert tuned.per_device_train_batch_size == 4
+        assert tuned.gradient_accumulation_steps == 1
+        assert total_steps == 96
+        assert tuned.warmup_steps == 9
+
+
+def test_recommend_training_hyperparams_rejects_invalid_count_and_builds_guide() -> None:
+    with pytest.raises(ValidationError):
+        recommend_training_hyperparams(0)
+    assert "2 件以上" in describe_auto_tune_summary(1)
+    guide = describe_auto_tune_summary(50)
+    assert "学習 45 件 / 検証 5 件" in guide
+    assert "計 96 ステップ" in guide
+    assert "100〜300 発話" in guide
+
+
+@pytest.mark.parametrize(
+    ("preset", "expected_epochs", "expected_batch", "expected_accum"),
+    [
+        ("tiny", 10, 2, 1),
+        ("small", 8, 4, 1),
+        ("medium", 5, 4, 2),
+        ("large", 3, 4, 4),
+    ],
+)
+def test_get_preset_hyperparams_and_advice_levels(
+    preset: str,
+    expected_epochs: int,
+    expected_batch: int,
+    expected_accum: int,
+) -> None:
+    hp = get_preset_hyperparams(preset, 45)
+    assert hp.num_train_epochs == expected_epochs
+    assert hp.per_device_train_batch_size == expected_batch
+    assert hp.gradient_accumulation_steps == expected_accum
+
+    manual = get_preset_hyperparams("manual", 45)
+    assert manual == TrainingHyperparams()
+
+    with pytest.raises(ValidationError, match="Unknown training preset"):
+        get_preset_hyperparams("invalid_preset", 45)
+
+    assert "最低 2 件以上" in describe_dataset_size_advice(1)
+    assert "お試し" in describe_dataset_size_advice(10)
+    assert "少量" in describe_dataset_size_advice(50)
+    assert "おすすめの実用ライン" in describe_dataset_size_advice(150)
+    assert "大量データ" in describe_dataset_size_advice(350)
+    assert "手動設定" in describe_preset_summary("manual", 50)

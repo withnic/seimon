@@ -9,6 +9,7 @@ import tempfile
 import uuid
 import wave
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -34,6 +35,8 @@ from seimon.features.training.model import (
 from seimon.features.training.service import (
     apply_train_config_overrides,
     build_training_plan,
+    estimate_training_steps,
+    get_preset_hyperparams,
     normalize_whisper_language,
     parse_train_config_dict,
     resolve_precision_flags,
@@ -511,6 +514,8 @@ def prepare_training_plan(
     base_model: str | None = None,
     num_train_epochs: int | None = None,
     learning_rate: float | None = None,
+    auto_tune: bool = False,
+    preset: str | None = None,
     pre_prepare_check: Callable[[], None] | None = None,
 ) -> TrainingPlan:
     """Resolve config, prepare or inspect dataset, and build a validated TrainingPlan."""
@@ -546,6 +551,31 @@ def prepare_training_plan(
             pre_write_check=pre_prepare_check,
         )
 
+    effective_preset = preset if preset is not None else ("auto" if auto_tune else "manual")
+    if effective_preset != "manual" and config_path is None:
+        train_rows_count = sum(1 for row in rows if row.split == "train")
+        if train_rows_count >= 1:
+            tuned_training = get_preset_hyperparams(
+                effective_preset,
+                train_rows_count,
+                base=effective_config.training,
+            )
+            tuned_config = apply_train_config_overrides(
+                replace(effective_config, training=tuned_training),
+                num_train_epochs=num_train_epochs,
+                learning_rate=learning_rate,
+            )
+            _, total_steps = estimate_training_steps(train_rows_count, tuned_config.training)
+            clipped_warmup = (
+                0
+                if total_steps <= 2
+                else min(tuned_config.training.warmup_steps, max(1, total_steps // 5))
+            )
+            effective_config = replace(
+                tuned_config,
+                training=replace(tuned_config.training, warmup_steps=clipped_warmup),
+            )
+
     try:
         resolved_project_dir = project_dir.resolve()
     except OSError as exc:
@@ -561,6 +591,7 @@ def prepare_training_plan(
 
 def _import_ml_dependencies() -> tuple[Any, Any, Any, Any]:
     """Lazily import ML libraries so lightweight environments work without GPU/torch."""
+    os.environ.setdefault("USE_HUB_KERNELS", "0")
     try:
         import datasets
         import peft

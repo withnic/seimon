@@ -1,5 +1,6 @@
 """Infra layer for evaluation target resolution, Whisper inference, and report persistence."""
 
+import os
 from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Protocol
@@ -56,6 +57,7 @@ class TranscriberBackend(Protocol):
 
 def _import_eval_ml_dependencies() -> tuple[Any, Any, Any]:
     """Lazily import torch, transformers, and soundfile for Whisper inference."""
+    os.environ.setdefault("USE_HUB_KERNELS", "0")
     try:
         import soundfile
         import torch

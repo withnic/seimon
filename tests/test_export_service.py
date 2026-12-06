@@ -282,3 +282,6 @@ def test_export_normalizes_regional_language_to_primary_subtag(
     nb = build_colab_notebook(ExportOptions(language=raw_lang))
     load_cell_src = "".join(nb["cells"][3]["source"])
     assert f'DEFAULT_LANGUAGE = "{expected_lang}"' in load_cell_src
+    assert 'os.environ.setdefault("USE_HUB_KERNELS", "0")' in load_cell_src
+    train_cell_src = "".join(nb["cells"][4]["source"])
+    assert 'os.environ.setdefault("USE_HUB_KERNELS", "0")' in train_cell_src

@@ -1,119 +1,88 @@
 # seimon
 
-個人の声・独自語彙に合わせて Whisper 音声認識モデルを LoRA ファインチューニングするためのローカル録音スタジオ＆学習・評価ツールです。
-デスクトップ GUI（`tkinter`、WebView 不使用）または CLI で台本を 1 発話ずつ録音・個別録り直しし、**Google Colab（`MyDrive/whisper_lora/`）向けエクスポート** と **ローカル GPU（RTX 3090 等）での LoRA 学習・CER 評価** の両方に対応しています。
-
-## 主な機能
-
-- **台本取り込み**: `.txt` / `.csv` / `.jsonl`（UTF-8）を 1 発話ずつ自動分割して連番 ID（`001`, `002`, ...）を採番
-- **デスクトップ GUI & 補助 CLI**: セリフ一覧・進捗表示、16kHz / モノラル / 16-bit PCM WAV の録音・再生・特定発話だけの個別録り直し・スキップ・中断再開
-- **Google Colab 連携エクスポート**: `whisper_lora/` 構成（`dataset/metadata.csv`, `dataset/audio/001.wav`, `train_config.json`, `train_colab.ipynb`）をそのまま出力
-- **ローカル GPU LoRA 学習**: `openai/whisper-large-v3-turbo` 等（RTX 3090 向け `bf16` + gradient checkpointing 既定）を PEFT LoRA で学習し、マージ済み Hugging Face モデルを保存
-- **CER（文字誤り率）評価**: 検証用データに対する文字起こし・CER 算出、ベースモデルとの比較レポート（`outputs/eval_report.json`）出力
+自分の声やよく使う言葉に合わせて、音声認識 AI（Whisper）をかしこく育てるデスクトップアプリです。  
+難しいコマンドや機械学習の専門知識がなくても、**画面のボタンだけで「台本の録音 → 学習 → 精度チェック」** まで進められます。
 
 ---
 
-## クイックスタート
+## クイックスタート（3 ステップ）
 
-### 1. 前提環境
+### ステップ 1: クリックでアプリを起動する
 
-- Python **3.11** 以上
-- [uv](https://docs.astral.sh/uv/) **0.8.0** 以上
+* リポジトリのフォルダにある **[seimon.bat](seimon.bat)** をダブルクリックします（Windows）。
+* 初回だけ自動で必要な準備が走り、そのあと録音画面が開きます。
 
-### 2. セットアップ
-
-録音・エクスポート・Google Colab 向けデータセット作成のみを行う場合（軽量）：
-
-```sh
-uv sync --project .
-```
-
-ローカル GPU（RTX 3090 等）で直接 LoRA 学習・CER 評価まで行う場合（ML 依存を追加）：
-
-```sh
-uv sync --project . --extra train
-```
-
-### 3. 台本ファイルを用意する（例: `script.txt`）
-
-UTF-8 で 1 行 1 セリフのテキストファイルを作成します（空行と `#` 始まりはコメントとして無視されます）。
-
-```text
-# サンプル台本
-おはようございます。本日の作業を開始します。
-次の音声認識テストへ進んでください。
-ありがとうございました。
-```
-
-### 4. GUI を起動して録音する
-
-#### Windows（クリックだけで起動・おすすめ）
-
-リポジトリ直下の **[seimon.bat](seimon.bat)** をダブルクリックするだけで起動します（初回のみ自動で環境セットアップが走り、以降は黒いコンソール画面なしで GUI が開きます）。
-
-- デスクトップへショートカットを作っておけば、どの場所からでもワンクリックで起動できます。
-- 既存のプロジェクトフォルダを `seimon.bat` にドラッグ＆ドロップすると、そのプロジェクトを開いた状態で起動します。
-
-#### コマンドで起動する場合
-
-```sh
-uv run --project . python -m seimon
-```
-
-1. ツールバーの **「台本から新規作成」** をクリックし、`script.txt` とプロジェクト保存先フォルダを選択します。
-2. 左の一覧からセリフを選び、**「録音開始」** → 話し終えたら **「録音停止」** → **「再生」** で音声を確認します。
-3. 録り直したい場合は同じセリフを選んで再度 **「録音開始」** を押すだけで、その発話だけを安全に録り直せます。
-
-### 5. 学習させる（2 通りから選択）
-
-#### ルート A: Google Colab で学習する（ローカル GPU 不要）
-
-1. GUI 上部の **「whisper_lora/ エクスポート」** をクリックして出力先フォルダを選びます。
-2. 生成された `whisper_lora/` フォルダを、Google Drive の **`MyDrive/whisper_lora/`** にアップロードします。
-3. Google Drive 上の `train_colab.ipynb` を Google Colab で開き、GPU ランタイムを選択してセルを上から実行します。
-
-#### ルート B: ローカル GPU（RTX 3090 等）で学習・評価する
-
-1. GUI の **「学習」** タブを開き、必要に応じてモデルやエポック数を調整して **「ローカル LoRA 学習」** をクリックします（進捗は「実行ログ」タブに表示されます）。
-2. 学習完了後、**「評価（CER）」** タブで **「ベースモデル比較:」** にチェックを入れ **「CER 評価を実行」** を押すと、学習前後の精度比較を確認できます。
+> 前提: Python 3.11〜3.12 と [uv](https://docs.astral.sh/uv/) 0.8.0 以上が入っていること。  
+> ローカルの NVIDIA GPU（RTX 3090 等）で直接学習させる場合は、最初に 1 回だけ `uv sync --project . --extra train` を実行しておきます。
 
 ---
 
-## 詳しい使い方（How-to ガイド）
+### ステップ 2: 台本を読み込んで録音する
 
-台本の詳しい形式（CSV / JSONL）、CLI での録音・個別録り直し、`MyDrive/whisper_lora/` での Colab 実行手順、ローカル RTX 3090 での学習・CER 評価、トラブルシューティングは以下を参照してください。
+1. 読み上げたいセリフを 1 行ずつ書いたテキストファイル（例: `script.txt`）を用意します（UTF-8）。
+   ```text
+   おはようございます。本日の作業を開始します。
+   専門用語や固有名詞、自分の口癖を入れたセリフも効果的です。
+   ありがとうございました。
+   ```
+2. 画面左上の **「台本から新規作成」** を押し、`script.txt` と保存先の空フォルダを選びます。
+3. 画面上部の **「マイク」** / **「出力」** で使う機器を選び、セリフを見ながら **「録音開始」→「録音停止」** を繰り返します。
+   * **「再生」** で聞き直し、失敗した発話だけを選び直して **「録り直し開始」** ができます。
+   * 途中で閉じても、次回 **「既存プロジェクトを開く」** から続きから録音できます。
 
-👉 **[詳細ガイド: docs/howto.md](docs/howto.md)**
+> **精度を上げるコツ**: Whisper は一般的な日本語はもともと上手なので、普段よく言い間違え・誤変換される **固有の言葉や話し方** を台本に混ぜるのが一番効果的です。
+
+#### どれくらい録音すればいい？（発話数の目安）
+
+| 録音数 | 向いている用途 | 画面で選ぶプリセット | 期待できる効果 |
+| :--- | :--- | :--- | :--- |
+| **〜30 発話** | まずは操作の動作確認 | `お試し・超少量`（または `自動おすすめ`） | 動作テスト向け。まだ精度差は出にくいです |
+| **30〜100 発話** | 特定の苦手単語・名前だけ直す | `少量`（または `自動おすすめ`） | 狙った単語は直りますが、全体スコアは誤差の範囲になりがちです |
+| **100〜300 発話** | **実用おすすめライン** | `標準・おすすめ`（または `自動おすすめ`） | 自分の声質・よく使う言い回しでの改善を実感しやすい量です |
+| **300 発話〜** | 本格的なパーソナライズ | `大量`（または `自動おすすめ`） | 多様な話題・話し方でも安定して精度が上がります |
 
 ---
 
-## CLI コマンド早見表
+### ステップ 3: 学習させる（2 通り）
 
-GUI だけでなく、すべての操作を CLI からも実行できます（例：`uv run --project . python -m seimon <subcommand>`）。
+#### パターン A: 自分のパソコンの GPU（RTX 3090 等）でそのまま学習する
 
-| コマンド | 用途 | 実行例 |
-| :--- | :--- | :--- |
-| `gui`（または引数なし） | デスクトップ GUI を起動 | `uv run --project . python -m seimon gui ./my_project` |
-| `init` | 台本から新規プロジェクト作成 | `uv run --project . python -m seimon init ./my_project --script ./script.txt --language ja` |
-| `status` | 録音進捗サマリを表示 | `uv run --project . python -m seimon status ./my_project` |
-| `record` | 対話 CLI で録音・個別録り直し | `uv run --project . python -m seimon record ./my_project --id 003` |
-| `export` | `whisper_lora/` 一式を出力 | `uv run --project . python -m seimon export ./my_project --out ./out` |
-| `train` | ローカル GPU で LoRA 学習 | `uv run --project . --extra train python -m seimon train ./my_project` |
-| `eval` | 検証分割で CER 評価・比較 | `uv run --project . --extra train python -m seimon eval ./my_project --model outputs/merged_model --compare-base openai/whisper-large-v3-turbo` |
+1. 画面右下の **「学習」** タブを開きます。
+2. **「学習プリセット」** は **「自動おすすめ（発話数から自動判定）」** のまま（または上の表からデータ量に合うものを選択）にして、**「ローカル LoRA 学習」** をクリックします。
+3. 学習が終わったら、**「評価（CER）」** タブで **「ベースモデル比較:」** にチェックを入れ、**「CER 評価を実行」** を押します。
+
+#### 評価結果の見方と、次にやること
+
+* **「元のモデルより +○% 改善しました！」**: 成功です。下の表で正解と認識結果を見比べて問題なければ完了です。
+* **「元のモデルとほぼ同じです」**:
+  1. 検証データが 5〜10 件と少ないときは、**1〜2 文字の漢字/ひらがな差** だけで数値が動きます。下の表で「自分が直したかった単語が正しく認識されているか」を見てください。
+  2. 全体をもっと良くしたい場合は、**Whisper がよく間違える言葉・口癖を含むセリフを追加して 100〜300 発話以上** に増やして再学習してください。
+* **「元のモデルより悪化しました」**: データ量が少なすぎるか録音ノイズが多い可能性があります。録音の聞き直し・セリフ追加（100 発話以上）をおすすめします。
+
+#### パターン B: Google Colab（クラウド）で学習する
+
+ローカルに強い GPU がない場合はこちらを使います。
+
+1. 画面上部の **「whisper_lora/ エクスポート」** を押し、出力先フォルダを選びます。
+2. できた `whisper_lora` フォルダを、Google Drive の **`MyDrive/whisper_lora/`** へアップロードします。
+3. 中にある `train_colab.ipynb` を Google Colab で開き、GPU ランタイムにして上からセルを実行します。
 
 ---
 
-## 開発・検証コマンド
+## 結果の見方やエラーで困ったら（AI にそのまま相談する）
 
-```sh
-# フォーマット・Lint・軽量テスト（ML モデルなしの高速テスト）
-uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify ruff format --check .
-uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify ruff check .
-uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify pytest -m "not slow"
+画面の **「実行ログ」** タブや **「評価（CER）」** タブにある **「AI 相談用レポートをコピー」** ボタンを押してください。
 
-# 一括検証フック
-reifu hook verify
+* 録音件数・学習設定・評価結果（正解 vs 元モデル vs 学習後）・直近のエラーログが 1 回でコピーされます。
+* そのまま ChatGPT / Claude / Gemini などに貼り付けるだけで、**「精度が上がったか」「次に何をすればいいか」「エラーの直し方」** をすぐ相談できます。
 
-# 実モデルを使うスローテスト（slow extra 環境）
-uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify --extra slow pytest -m slow
-```
+---
+
+## 詳細ガイド・開発者向けコマンド
+
+* 詳しい手順（CSV/JSONL 台本・CLI 操作・Colab 詳細・トラブル対処）: **[docs/howto.md](docs/howto.md)**
+* CLI からの主な起動例:
+  * GUI 起動: `uv run --project . python -m seimon`
+  * ローカル学習: `uv run --project . --extra train python -m seimon train ./my_project`
+  * CER 評価比較: `uv run --project . --extra train python -m seimon eval ./my_project --model outputs/merged_model --compare-base openai/whisper-large-v3-turbo`
+* 検証コマンド: `reifu hook verify`（または `uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify pytest -m "not slow"`）

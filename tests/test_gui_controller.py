@@ -560,3 +560,107 @@ def test_gui_controller_refreshes_and_selects_audio_devices(tmp_path: Path) -> N
     assert controller.selected_input_device is None
     assert audio_dev.selected_in is None
     assert controller.selected_output_device == 2
+
+
+def test_gui_controller_auto_tune_training_and_ai_consultation_report(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from seimon.features.evaluation.model import (
+        EvalExecutionResult,
+        EvalReport,
+        EvalSample,
+        ModelEvalSummary,
+    )
+    from seimon.features.training.model import TrainingResult
+
+    lines = [f"セリフ番号 {i:02d} です。" for i in range(1, 51)]
+    script_file = tmp_path / "script50.txt"
+    script_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    project_dir = tmp_path / "proj50"
+
+    wav_repo = WavRepository()
+    controller = GuiController(clock=FakeClock(), audio_device=FakeAudioDevice([_pcm(1.0)]))
+    project = controller.create_project_from_script(project_dir, script_file)
+    for utt in project.utterances:
+        relpath = f"audio/{utt.id}.wav"
+        wav_repo.write_wav_atomic(project_dir, relpath, _pcm(1.0))
+        utt.status = UtteranceStatus.RECORDED
+        utt.audio_relpath = relpath
+        utt.duration_sec = 1.0
+        utt.recorded_at = "2026-12-06T19:00:00+09:00"
+    controller._script_repo.save_project(project_dir, project)
+
+    captured_plans = []
+
+    class CapturingTrainer:
+        def check_available(self) -> None:
+            return None
+
+        def run(self, plan, progress_cb=None):
+            captured_plans.append(plan)
+            if progress_cb is not None:
+                progress_cb("step 12: epoch=1.0")
+            adapter_dir = project_dir / "outputs" / "lora_adapter"
+            merged_dir = project_dir / "outputs" / "merged_model"
+            adapter_dir.mkdir(parents=True, exist_ok=True)
+            merged_dir.mkdir(parents=True, exist_ok=True)
+            return TrainingResult(
+                train_loss=0.1234,
+                global_step=96,
+                lora_adapter_dir=str(adapter_dir),
+                merged_model_dir=str(merged_dir),
+                used_bf16=True,
+                used_fp16=False,
+            )
+
+    class CapturingTranscriber:
+        def transcribe_batch(self, model_path_or_id, audio_paths, language):
+            if model_path_or_id == "openai/whisper-large-v3-turbo":
+                return ["ミスした認識" for _ in audio_paths]
+            return ["セリフ番号 01 です。" for _ in audio_paths]
+
+    ctrl = GuiController(
+        clock=FakeClock(),
+        audio_device=FakeAudioDevice([_pcm(1.0)]),
+        trainer_backend=CapturingTrainer(),
+        transcriber_backend=CapturingTranscriber(),
+    )
+    ctrl.open_project(project_dir)
+
+    # Report before training/eval still works cleanly
+    initial_report = ctrl.build_ai_consultation_report()
+    assert "recording_script" not in initial_report
+    assert "script50" in initial_report
+    assert "録音済 50 件" in initial_report
+
+    ctrl.run_training(preset="small")
+    assert len(captured_plans) == 1
+    tr = captured_plans[0].config.training
+    assert tr.num_train_epochs == 8
+    assert tr.per_device_train_batch_size == 4
+    assert tr.gradient_accumulation_steps == 1
+    assert tr.warmup_steps == 9
+
+    eval_out = ctrl.run_evaluation(
+        model="outputs/merged_model",
+        compare_base="openai/whisper-large-v3-turbo",
+    )
+    assert isinstance(eval_out, EvalExecutionResult)
+
+    # Also simulate an error line recorded into consultation report
+    ctrl.record_log("[ERROR] サンプルエラー: test error")
+    full_report = ctrl.build_ai_consultation_report()
+    assert "AI 相談用" in full_report
+    assert "学習=45 件 / 検証=5 件" in full_report
+    assert "ステップ数=96" in full_report
+    assert "文字の正確さ" in full_report
+    assert "サンプル比較:" in full_report
+    assert "[ERROR] サンプルエラー: test error" in full_report
+
+    # Silence unused-import lint by verifying EvalReport shape compatibility
+    dummy = replace(
+        eval_out.report,
+        target_summary=ModelEvalSummary("m", 1, 0.0, 0.0),
+        samples=[EvalSample("001", "audio/001.wav", "a", "a", 0.0)],
+    )
+    assert isinstance(dummy, EvalReport)

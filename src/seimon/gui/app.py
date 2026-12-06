@@ -13,6 +13,7 @@ from seimon.features.training.model import (
     DEFAULT_LEARNING_RATE,
     DEFAULT_NUM_TRAIN_EPOCHS,
 )
+from seimon.features.training.service import describe_preset_summary
 from seimon.gui.controller import GuiController
 from seimon.shared.errors import SeimonError
 
@@ -25,6 +26,15 @@ _STATUS_LABELS: dict[UtteranceStatus, str] = {
 
 _DEFAULT_DEVICE_LABEL = "既定（システム標準）"
 
+_PRESET_CHOICES: tuple[tuple[str, str], ...] = (
+    ("auto", "自動おすすめ（発話数から自動判定）"),
+    ("tiny", "お試し・超少量（〜30 発話向け）"),
+    ("small", "少量（30〜100 発話向け / 苦手単語の調整）"),
+    ("medium", "標準・おすすめ（100〜300 発話向け）"),
+    ("large", "大量（300 発話以上向け）"),
+    ("manual", "手動設定（エポック・学習率を自分で入力）"),
+)
+
 
 def _format_device_label(device: AudioDeviceInfo) -> str:
     if device.hostapi:
@@ -36,6 +46,47 @@ def _excerpt_text(text: str, max_chars: int = 36) -> str:
     if len(text) <= max_chars:
         return text
     return f"{text[: max_chars - 1]}…"
+
+
+def _format_eval_summary_lines(report: Any) -> list[str]:
+    target = report.target_summary
+    target_acc = max(0.0, (1.0 - target.corpus_cer) * 100.0)
+    target_err = target.corpus_cer * 100.0
+    lines = [
+        f"学習後モデルの正確さ: {target_acc:.1f}% "
+        f"(文字ミス率 {target_err:.1f}% / テスト {target.sample_count} 件 / "
+        f"CER={target.corpus_cer:.4f})"
+    ]
+    if report.base_summary is not None and report.cer_delta is not None:
+        base = report.base_summary
+        base_acc = max(0.0, (1.0 - base.corpus_cer) * 100.0)
+        delta_pct = -report.cer_delta * 100.0
+        if report.cer_delta <= -0.01:
+            verdict = f"元のモデル ({base_acc:.1f}%) より +{delta_pct:.1f}% 改善しました！"
+            next_step = "次: 下の表で苦手単語が直っていれば成功です。"
+        elif report.cer_delta >= 0.01:
+            verdict = f"元のモデル ({base_acc:.1f}%) より {-delta_pct:.1f}% 悪化しました"
+            next_step = (
+                "次: Whisper が間違えやすい単語や話し方を含むセリフを"
+                " 100〜300 発話ほど集めて再学習するのがおすすめです。"
+            )
+        else:
+            verdict = (
+                f"元のモデル ({base_acc:.1f}%) とほぼ同じです"
+                f"（差 {delta_pct:+.1f}%・1〜2 文字レベルの誤差）"
+            )
+            next_step = (
+                "次: 一般文は元モデルも得意なため、固有名詞・口癖を混ぜて"
+                " 100 発話以上に増やすと差が出やすくなります。"
+            )
+        lines.append(f"比較結果: {verdict} (差分={report.cer_delta:+.4f})")
+        lines.append(next_step)
+    if target.sample_count < 10:
+        lines.append(
+            f"※ テストが {target.sample_count} 件と少ないため、1〜2 文字の違いで数値が動きます。"
+            "下の表で直接見比べてみてください。"
+        )
+    return lines
 
 
 class SeimonApp:
@@ -307,11 +358,21 @@ class SeimonApp:
         log_scroll.grid(row=0, column=1, sticky="ns")
         self._log_text.configure(yscrollcommand=log_scroll.set)
 
+        log_actions = ttk.Frame(log_tab, padding=(0, 6, 0, 0))
+        log_actions.grid(row=1, column=0, columnspan=2, sticky="w")
+        self._btn_copy_report_log = ttk.Button(
+            log_actions,
+            text="AI 相談用レポートをコピー",
+            command=self._handle_copy_ai_report,
+        )
+        self._btn_copy_report_log.grid(row=0, column=0)
+
         ml_tab = ttk.Frame(notebook, padding=10)
         ml_tab.columnconfigure(1, weight=1)
         notebook.add(ml_tab, text="学習")
 
         self._train_base_model_var = tk.StringVar(value=DEFAULT_BASE_MODEL)
+        self._train_preset_var = tk.StringVar(value=_PRESET_CHOICES[0][1])
         self._train_epochs_var = tk.StringVar(value=str(DEFAULT_NUM_TRAIN_EPOCHS))
         self._train_lr_var = tk.StringVar(value=str(DEFAULT_LEARNING_RATE))
         self._train_dataset_var = tk.StringVar(value="")
@@ -323,9 +384,23 @@ class SeimonApp:
         self._entry_base_model = ttk.Entry(ml_tab, textvariable=self._train_base_model_var)
         self._entry_base_model.grid(row=0, column=1, columnspan=2, sticky="ew", pady=2)
 
+        ttk.Label(ml_tab, text="学習プリセット:").grid(
+            row=1, column=0, sticky="w", padx=(0, 6), pady=2
+        )
+        self._combo_preset = ttk.Combobox(
+            ml_tab,
+            textvariable=self._train_preset_var,
+            values=[label for _, label in _PRESET_CHOICES],
+            state="readonly",
+        )
+        self._combo_preset.grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
+        self._combo_preset.bind("<<ComboboxSelected>>", self._handle_preset_change)
+
         hyper_frame = ttk.Frame(ml_tab)
-        hyper_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=2)
-        ttk.Label(hyper_frame, text="エポック数:").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        hyper_frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=2)
+        ttk.Label(hyper_frame, text="手動時 — エポック数:").grid(
+            row=0, column=0, sticky="w", padx=(0, 6)
+        )
         self._entry_epochs = ttk.Entry(hyper_frame, textvariable=self._train_epochs_var, width=8)
         self._entry_epochs.grid(row=0, column=1, sticky="w", padx=(0, 14))
         ttk.Label(hyper_frame, text="学習率:").grid(row=0, column=2, sticky="w", padx=(0, 6))
@@ -333,31 +408,31 @@ class SeimonApp:
         self._entry_lr.grid(row=0, column=3, sticky="w")
 
         ttk.Label(ml_tab, text="データセット (任意):").grid(
-            row=2, column=0, sticky="w", padx=(0, 6), pady=2
+            row=3, column=0, sticky="w", padx=(0, 6), pady=2
         )
         self._entry_dataset = ttk.Entry(ml_tab, textvariable=self._train_dataset_var)
-        self._entry_dataset.grid(row=2, column=1, sticky="ew", pady=2)
+        self._entry_dataset.grid(row=3, column=1, sticky="ew", pady=2)
         self._btn_browse_dataset = ttk.Button(
             ml_tab,
             text="選択...",
             command=self._handle_browse_dataset,
         )
-        self._btn_browse_dataset.grid(row=2, column=2, padx=(6, 0), pady=2)
+        self._btn_browse_dataset.grid(row=3, column=2, padx=(6, 0), pady=2)
 
         ttk.Label(ml_tab, text="設定 JSON (任意):").grid(
-            row=3, column=0, sticky="w", padx=(0, 6), pady=2
+            row=4, column=0, sticky="w", padx=(0, 6), pady=2
         )
         self._entry_config = ttk.Entry(ml_tab, textvariable=self._train_config_var)
-        self._entry_config.grid(row=3, column=1, sticky="ew", pady=2)
+        self._entry_config.grid(row=4, column=1, sticky="ew", pady=2)
         self._btn_browse_config = ttk.Button(
             ml_tab,
             text="選択...",
             command=self._handle_browse_config,
         )
-        self._btn_browse_config.grid(row=3, column=2, padx=(6, 0), pady=2)
+        self._btn_browse_config.grid(row=4, column=2, padx=(6, 0), pady=2)
 
         ml_buttons = ttk.Frame(ml_tab)
-        ml_buttons.grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 6))
+        ml_buttons.grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 4))
 
         self._btn_train = ttk.Button(
             ml_buttons,
@@ -366,18 +441,13 @@ class SeimonApp:
         )
         self._btn_train.grid(row=0, column=0, padx=(0, 8))
 
-        self._ml_notice_var = tk.StringVar(
-            value=(
-                "ローカル Whisper LoRA 学習を実行できます"
-                "（データセット未指定時は outputs/dataset/ を自動準備）。"
-            )
-        )
+        self._ml_notice_var = tk.StringVar(value="")
         ttk.Label(
             ml_tab,
             textvariable=self._ml_notice_var,
             justify=tk.LEFT,
             anchor="w",
-        ).grid(row=5, column=0, columnspan=3, sticky="ew")
+        ).grid(row=6, column=0, columnspan=3, sticky="ew")
 
         eval_tab = ttk.Frame(notebook, padding=8)
         eval_tab.columnconfigure(1, weight=1)
@@ -430,11 +500,17 @@ class SeimonApp:
             text="CER 評価を実行",
             command=self._handle_eval,
         )
-        self._btn_eval.grid(row=0, column=0, padx=(0, 10))
+        self._btn_eval.grid(row=0, column=0, padx=(0, 8))
+        self._btn_copy_report_eval = ttk.Button(
+            eval_actions,
+            text="AI 相談用レポートをコピー",
+            command=self._handle_copy_ai_report,
+        )
+        self._btn_copy_report_eval.grid(row=0, column=1, padx=(0, 10))
         ttk.Label(
             eval_actions,
-            text="※データセット未指定時は outputs/dataset/ または project.json 分割を使用",
-        ).grid(row=0, column=1, sticky="w")
+            text="※データ未指定時は検証分割を自動評価",
+        ).grid(row=0, column=2, sticky="w")
 
         self._eval_summary_var = tk.StringVar(value="評価未実行")
         ttk.Label(
@@ -536,7 +612,25 @@ class SeimonApp:
 
         self._refresh_tree(project.utterances if project is not None else [], selected)
         self._refresh_devices_ui(is_recording or is_busy or self._closing)
+        self._refresh_train_guide(summary.recorded if summary is not None else 0)
         self._refresh_buttons(project is not None, selected, is_recording, is_busy)
+
+    def _selected_preset_key(self) -> str:
+        idx = self._combo_preset.current()
+        if 0 <= idx < len(_PRESET_CHOICES):
+            return _PRESET_CHOICES[idx][0]
+        label = self._train_preset_var.get()
+        for key, choice_label in _PRESET_CHOICES:
+            if choice_label == label:
+                return key
+        return "auto"
+
+    def _refresh_train_guide(self, recorded_count: int) -> None:
+        preset_key = self._selected_preset_key()
+        self._ml_notice_var.set(describe_preset_summary(preset_key, recorded_count))
+
+    def _handle_preset_change(self, _event: Any) -> None:
+        self._refresh_ui()
 
     def _refresh_devices_ui(self, blocked: bool) -> None:
         self._updating_devices = True
@@ -662,8 +756,6 @@ class SeimonApp:
         train_input_state = tk.DISABLED if blocked else tk.NORMAL
         for widget in (
             self._entry_base_model,
-            self._entry_epochs,
-            self._entry_lr,
             self._entry_dataset,
             self._btn_browse_dataset,
             self._entry_config,
@@ -675,6 +767,12 @@ class SeimonApp:
             self._btn_browse_eval_dataset,
         ):
             widget.configure(state=train_input_state)
+        self._combo_preset.configure(state="disabled" if blocked else "readonly")
+        manual_hyper_state = (
+            tk.NORMAL if (not blocked and self._selected_preset_key() == "manual") else tk.DISABLED
+        )
+        self._entry_epochs.configure(state=manual_hyper_state)
+        self._entry_lr.configure(state=manual_hyper_state)
         eval_base_state = (
             tk.NORMAL if (not blocked and self._eval_compare_base_var.get()) else tk.DISABLED
         )
@@ -707,7 +805,9 @@ class SeimonApp:
     def _show_error(self, title: str, message: str) -> None:
         if self._destroyed:
             return
-        self._append_log(f"[ERROR] {title}: {message}")
+        line = f"[ERROR] {title}: {message}"
+        self._controller.record_log(line)
+        self._append_log(line)
         self._refresh_ui()
         if self._closing:
             return
@@ -887,24 +987,30 @@ class SeimonApp:
 
     def _handle_train(self) -> None:
         base_model = self._train_base_model_var.get().strip() or None
+        preset_key = self._selected_preset_key()
         epochs_raw = self._train_epochs_var.get().strip()
         lr_raw = self._train_lr_var.get().strip()
         dataset_dir = self._train_dataset_var.get().strip() or None
         config_path = self._train_config_var.get().strip() or None
 
-        try:
-            epochs = int(epochs_raw) if epochs_raw else None
-        except ValueError:
-            self._show_error(
-                "ローカル LoRA 学習", f"エポック数は整数で指定してください: {epochs_raw!r}"
-            )
-            return
+        epochs: int | None = None
+        lr: float | None = None
+        if preset_key == "manual":
+            try:
+                epochs = int(epochs_raw) if epochs_raw else None
+            except ValueError:
+                self._show_error(
+                    "ローカル LoRA 学習", f"エポック数は整数で指定してください: {epochs_raw!r}"
+                )
+                return
 
-        try:
-            lr = float(lr_raw) if lr_raw else None
-        except ValueError:
-            self._show_error("ローカル LoRA 学習", f"学習率は数値で指定してください: {lr_raw!r}")
-            return
+            try:
+                lr = float(lr_raw) if lr_raw else None
+            except ValueError:
+                self._show_error(
+                    "ローカル LoRA 学習", f"学習率は数値で指定してください: {lr_raw!r}"
+                )
+                return
 
         self._run_async(
             "ローカル LoRA 学習",
@@ -914,6 +1020,7 @@ class SeimonApp:
                 base_model=base_model,
                 epochs=epochs,
                 learning_rate=lr,
+                preset=preset_key,
             ),
             on_success=lambda res: (
                 self._show_info(
@@ -964,6 +1071,20 @@ class SeimonApp:
             on_success=self._on_eval_success,
         )
 
+    def _handle_copy_ai_report(self) -> None:
+        if self._destroyed or self._closing:
+            return
+        report_text = self._controller.build_ai_consultation_report()
+        self._root.clipboard_clear()
+        self._root.clipboard_append(report_text)
+        self._root.update_idletasks()
+        self._append_log("[INFO] AI 相談用レポートをクリップボードにコピーしました。")
+        self._show_info(
+            "コピー完了",
+            "AI 相談用レポートをクリップボードにコピーしました。\n"
+            "そのまま ChatGPT / Claude / Gemini 等に貼り付けて質問できます。",
+        )
+
     def _on_eval_success(self, result: Any) -> None:
         if self._destroyed:
             return
@@ -971,17 +1092,7 @@ class SeimonApp:
             return
 
         report = result.report
-        target = report.target_summary
-        summary_lines = [
-            f"対象 [{target.model_id}] ({target.sample_count} 件): "
-            f"Corpus CER={target.corpus_cer:.4f} / Mean CER={target.mean_cer:.4f}"
-        ]
-        if report.base_summary is not None and report.cer_delta is not None:
-            base = report.base_summary
-            summary_lines.append(
-                f"ベース [{base.model_id}]: "
-                f"Corpus CER={base.corpus_cer:.4f} / 差分={report.cer_delta:+.4f}"
-            )
+        summary_lines = _format_eval_summary_lines(report)
         self._eval_summary_var.set("\n".join(summary_lines))
 
         for item_id in self._eval_tree.get_children():

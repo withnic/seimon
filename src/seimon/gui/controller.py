@@ -47,11 +47,13 @@ from seimon.features.script.service import (
     parse_script,
     summarize_project,
 )
+from seimon.features.training.model import TrainingPlan
 from seimon.features.training.repository import (
     HuggingFaceWhisperLoRATrainer,
     TrainerBackend,
     prepare_training_plan,
 )
+from seimon.features.training.service import estimate_training_steps
 from seimon.shared.clock import Clock, SystemClock
 from seimon.shared.errors import SeimonError, ValidationError
 
@@ -121,6 +123,10 @@ class GuiController:
         self._selected_input_device: int | None = None
         self._selected_output_device: int | None = None
         self._devices_loaded = False
+        self._recent_logs: list[str] = []
+        self._last_training_plan: TrainingPlan | None = None
+        self._last_training_result: Any | None = None
+        self._last_eval_result: Any | None = None
 
     @property
     def input_devices(self) -> list[AudioDeviceInfo]:
@@ -216,9 +222,19 @@ class GuiController:
 
     def _emit_log(self, message: str) -> None:
         with self._lock:
+            self._recent_logs.append(message)
+            if len(self._recent_logs) > 60:
+                self._recent_logs = self._recent_logs[-60:]
             callback = self._on_log
         if callback is not None:
             callback(message)
+
+    def record_log(self, message: str) -> None:
+        """Record an external UI log line (e.g. error summary) for AI consultation reports."""
+        with self._lock:
+            self._recent_logs.append(message)
+            if len(self._recent_logs) > 60:
+                self._recent_logs = self._recent_logs[-60:]
 
     def _notify_state_change(self) -> None:
         with self._lock:
@@ -680,6 +696,8 @@ class GuiController:
         base_model: str | None = None,
         epochs: int | None = None,
         learning_rate: float | None = None,
+        auto_tune: bool = False,
+        preset: str | None = None,
         on_progress: Callable[[str], None] | None = None,
         **kwargs: Any,
     ) -> Any:
@@ -709,12 +727,19 @@ class GuiController:
                     runner_kwargs["dataset_dir"] = dataset_dir
                 if config_path is not None:
                     runner_kwargs["config_path"] = config_path
-                return runner(
+                if auto_tune:
+                    runner_kwargs["auto_tune"] = auto_tune
+                if preset is not None:
+                    runner_kwargs["preset"] = preset
+                result = runner(
                     project_dir=project_dir,
                     project=project,
                     on_progress=_forward_progress,
                     **runner_kwargs,
                 )
+                with self._lock:
+                    self._last_training_result = result
+                return result
 
             plan = prepare_training_plan(
                 project_dir,
@@ -724,13 +749,23 @@ class GuiController:
                 base_model=base_model,
                 num_train_epochs=epochs,
                 learning_rate=learning_rate,
+                auto_tune=auto_tune,
+                preset=preset,
                 pre_prepare_check=backend.check_available,
             )
+            tr = plan.config.training
+            _, total_steps = estimate_training_steps(plan.train_count, tr)
+            eff_batch = tr.per_device_train_batch_size * tr.gradient_accumulation_steps
             _forward_progress(
                 f"Prepared training plan (model={plan.config.base_model}, "
-                f"train={plan.train_count}, validation={plan.validation_count})"
+                f"train={plan.train_count}, validation={plan.validation_count}, "
+                f"epochs={tr.num_train_epochs}, lr={tr.learning_rate:g}, "
+                f"batch={eff_batch}, warmup={tr.warmup_steps}/{total_steps})"
             )
             result = backend.run(plan, progress_cb=_forward_progress)
+            with self._lock:
+                self._last_training_plan = plan
+                self._last_training_result = result
             _forward_progress(
                 f"Training finished (steps={result.global_step}, "
                 f"loss={result.train_loss:.4f}, merged={result.merged_model_dir})"
@@ -775,12 +810,15 @@ class GuiController:
                     runner_kwargs["dataset_dir"] = dataset_dir
                 if out_path is not None:
                     runner_kwargs["out_path"] = out_path
-                return runner(
+                result = runner(
                     project_dir=project_dir,
                     project=project,
                     on_progress=_forward_progress,
                     **runner_kwargs,
                 )
+                with self._lock:
+                    self._last_eval_result = result
+                return result
 
             model_arg = str(model) if model is not None else DEFAULT_EVAL_MODEL_RELPATH
             result = evaluate_project(
@@ -794,6 +832,8 @@ class GuiController:
                 out_path=Path(out_path) if out_path is not None else None,
                 progress_cb=_forward_progress,
             )
+            with self._lock:
+                self._last_eval_result = result
             summary = result.report.target_summary
             msg = (
                 f"Evaluation finished (samples={summary.sample_count}, "
@@ -808,3 +848,96 @@ class GuiController:
             with self._lock:
                 self._is_busy = False
             self._notify_state_change()
+
+    def build_ai_consultation_report(self) -> str:
+        """Build a plain-language diagnostic report that users can paste directly to an AI."""
+        with self._lock:
+            project = self._project
+            last_plan = self._last_training_plan
+            last_train = self._last_training_result
+            last_eval = self._last_eval_result
+            logs = list(self._recent_logs[-30:])
+
+        lines = [
+            "# seimon 状態・結果レポート（AI 相談用）",
+            "",
+            "以下の結果をもとに、①学習の効果が出ているか、②次にやるべきこと、",
+            "③エラーが出ている場合は原因と対処法を、専門用語をかみ砕いて教えてください。",
+            "",
+            "## 1. プロジェクト・録音状況",
+        ]
+
+        if project is None:
+            lines.append("- プロジェクト: 未読み込み")
+        else:
+            summary = summarize_project(project)
+            lines.extend(
+                [
+                    f"- プロジェクト名: {project.project_name} (言語: {project.language})",
+                    f"- 発話数: 合計 {summary.total} 件 / 録音済 {summary.recorded} 件 / "
+                    f"未録音 {summary.pending} 件 / スキップ {summary.skipped} 件",
+                    f"- 合計録音時間: {summary.total_duration_sec:.1f} 秒",
+                ]
+            )
+
+        lines.extend(["", "## 2. 学習の結果"])
+        if last_plan is None and last_train is None:
+            lines.append("- このセッションでのローカル学習結果: まだ実行されていません")
+        else:
+            if last_plan is not None:
+                tr = last_plan.config.training
+                eff_batch = tr.per_device_train_batch_size * tr.gradient_accumulation_steps
+                lines.append(
+                    f"- 設定: モデル={last_plan.config.base_model}, "
+                    f"学習={last_plan.train_count} 件 / 検証={last_plan.validation_count} 件, "
+                    f"エポック={tr.num_train_epochs}, 学習率={tr.learning_rate:g}, "
+                    f"実効バッチ={eff_batch}, ウォームアップ={tr.warmup_steps}"
+                )
+            if last_train is not None and hasattr(last_train, "global_step"):
+                lines.append(
+                    f"- 学習完了: ステップ数={last_train.global_step}, "
+                    f"最終損失(loss)={last_train.train_loss:.4f}, "
+                    f"bf16={last_train.used_bf16}, fp16={last_train.used_fp16}"
+                )
+            elif last_train is not None:
+                lines.append(f"- 学習結果: {last_train}")
+
+        lines.extend(["", "## 3. 評価（文字起こし精度）の結果"])
+        if last_eval is None or not hasattr(last_eval, "report"):
+            lines.append("- このセッションでの評価結果: まだ実行されていません")
+        else:
+            report = last_eval.report
+            target = report.target_summary
+            target_acc = max(0.0, (1.0 - target.corpus_cer) * 100.0)
+            lines.append(
+                f"- 評価対象 [{target.model_id}] ({target.sample_count} 件): "
+                f"文字の正確さ {target_acc:.1f}% (CER={target.corpus_cer:.4f})"
+            )
+            if report.base_summary is not None and report.cer_delta is not None:
+                base = report.base_summary
+                base_acc = max(0.0, (1.0 - base.corpus_cer) * 100.0)
+                diff_pct = -report.cer_delta * 100.0
+                lines.append(
+                    f"- 元モデル [{base.model_id}]: "
+                    f"文字の正確さ {base_acc:.1f}% (CER={base.corpus_cer:.4f}) / "
+                    f"変化 {diff_pct:+.1f}% (CER差分={report.cer_delta:+.4f})"
+                )
+            lines.append("- サンプル比較:")
+            for sample in report.samples[:20]:
+                sample_line = (
+                    f"  * [{sample.utterance_id}] 正解:「{sample.reference}」"
+                    f" / 学習後:「{sample.hypothesis}」(CER={sample.cer:.4f})"
+                )
+                if sample.base_hypothesis is not None and sample.base_cer is not None:
+                    sample_line += (
+                        f" / 元モデル:「{sample.base_hypothesis}」(CER={sample.base_cer:.4f})"
+                    )
+                lines.append(sample_line)
+
+        lines.extend(["", "## 4. 直近の実行ログ・エラー"])
+        if not logs:
+            lines.append("- ログはまだありません")
+        else:
+            lines.extend(logs)
+
+        return "\n".join(lines) + "\n"
