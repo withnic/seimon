@@ -41,6 +41,11 @@ from seimon.features.script.service import (
     parse_script,
     summarize_project,
 )
+from seimon.features.training.repository import (
+    HuggingFaceWhisperLoRATrainer,
+    TrainerBackend,
+    prepare_training_plan,
+)
 from seimon.shared.clock import Clock, SystemClock
 from seimon.shared.errors import SeimonError, TrainingRuntimeError, ValidationError
 
@@ -66,6 +71,7 @@ class GuiController:
         script_repo: ScriptRepository | None = None,
         wav_repo: WavRepository | None = None,
         export_repo: ExportRepository | None = None,
+        trainer_backend: TrainerBackend | None = None,
         train_runner: Callable[..., Any] | None = None,
         eval_runner: Callable[..., Any] | None = None,
         on_log: Callable[[str], None] | None = None,
@@ -81,6 +87,9 @@ class GuiController:
         self._wav_repo: WavRepository = wav_repo if wav_repo is not None else WavRepository()
         self._export_repo: ExportRepository = (
             export_repo if export_repo is not None else ExportRepository()
+        )
+        self._trainer_backend: TrainerBackend = (
+            trainer_backend if trainer_backend is not None else HuggingFaceWhisperLoRATrainer()
         )
         self._train_runner = train_runner
         self._eval_runner = eval_runner
@@ -145,8 +154,8 @@ class GuiController:
 
     @property
     def can_train(self) -> bool:
-        """Whether a local LoRA training runner is registered (Phase 5 hook)."""
-        return self._train_runner is not None
+        """Whether local Whisper LoRA training is enabled."""
+        return True
 
     @property
     def can_evaluate(self) -> bool:
@@ -537,18 +546,19 @@ class GuiController:
     def run_training(
         self,
         *,
+        dataset_dir: str | Path | None = None,
+        config_path: str | Path | None = None,
+        base_model: str | None = None,
+        epochs: int | None = None,
+        learning_rate: float | None = None,
         on_progress: Callable[[str], None] | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Extension hook for Phase 5 local Whisper LoRA training."""
+        """Prepare dataset/config and execute local Whisper LoRA training."""
         with self._lock:
             project, project_dir = self._require_project_idle()
-            if self._train_runner is None:
-                raise TrainingRuntimeError(
-                    "Local LoRA training is not available yet (scheduled for Phase 5). "
-                    "Use 'whisper_lora/ export' for Google Colab training."
-                )
             runner = self._train_runner
+            backend = self._trainer_backend
             self._is_busy = True
         self._notify_state_change()
 
@@ -558,12 +568,44 @@ class GuiController:
                 on_progress(message)
 
         try:
-            return runner(
-                project_dir=project_dir,
-                project=project,
-                on_progress=_forward_progress,
-                **kwargs,
+            if runner is not None:
+                runner_kwargs = dict(kwargs)
+                if epochs is not None:
+                    runner_kwargs["epochs"] = epochs
+                if base_model is not None:
+                    runner_kwargs["base_model"] = base_model
+                if learning_rate is not None:
+                    runner_kwargs["learning_rate"] = learning_rate
+                if dataset_dir is not None:
+                    runner_kwargs["dataset_dir"] = dataset_dir
+                if config_path is not None:
+                    runner_kwargs["config_path"] = config_path
+                return runner(
+                    project_dir=project_dir,
+                    project=project,
+                    on_progress=_forward_progress,
+                    **runner_kwargs,
+                )
+
+            plan = prepare_training_plan(
+                project_dir,
+                project,
+                dataset_dir=Path(dataset_dir) if dataset_dir is not None else None,
+                config_path=Path(config_path) if config_path is not None else None,
+                base_model=base_model,
+                num_train_epochs=epochs,
+                learning_rate=learning_rate,
             )
+            _forward_progress(
+                f"Prepared training plan (model={plan.config.base_model}, "
+                f"train={plan.train_count}, validation={plan.validation_count})"
+            )
+            result = backend.run(plan, progress_cb=_forward_progress)
+            _forward_progress(
+                f"Training finished (steps={result.global_step}, "
+                f"loss={result.train_loss:.4f}, merged={result.merged_model_dir})"
+            )
+            return result
         finally:
             with self._lock:
                 self._is_busy = False

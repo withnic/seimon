@@ -279,13 +279,13 @@ def test_gui_controller_cancel_and_ml_extension_hooks(tmp_path: Path) -> None:
     script_file.write_text("拡張フック確認\n", encoding="utf-8")
     project_dir = tmp_path / "proj"
 
-    # Default controller without Phase 5/6 runners
+    # Default controller has Phase 5 training enabled and Phase 6 evaluation pending
     default_ctrl = GuiController(clock=FakeClock(), audio_device=FakeAudioDevice([_pcm(1.0)]))
     default_ctrl.create_project_from_script(project_dir, script_file)
-    assert default_ctrl.can_train is False
+    assert default_ctrl.can_train is True
     assert default_ctrl.can_evaluate is False
 
-    with pytest.raises(TrainingRuntimeError):
+    with pytest.raises(ValidationError):
         default_ctrl.run_training()
     with pytest.raises(TrainingRuntimeError):
         default_ctrl.run_evaluation()

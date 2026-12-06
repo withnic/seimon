@@ -30,6 +30,11 @@ from seimon.features.recording.service import (
 )
 from seimon.features.script.repository import ScriptRepository
 from seimon.features.script.service import create_project, parse_script, summarize_project
+from seimon.features.training.repository import (
+    HuggingFaceWhisperLoRATrainer,
+    TrainerBackend,
+    prepare_training_plan,
+)
 from seimon.shared.clock import Clock, SystemClock
 from seimon.shared.errors import SeimonError, ValidationError
 
@@ -131,6 +136,39 @@ def build_parser() -> argparse.ArgumentParser:
         "--drive-root",
         default=DEFAULT_DRIVE_ROOT,
         help=f"Google Drive root path in Colab notebook (default: {DEFAULT_DRIVE_ROOT})",
+    )
+
+    train_parser = subparsers.add_parser(
+        "train",
+        help="Run local Whisper LoRA fine-tuning and save merged Hugging Face model",
+    )
+    train_parser.add_argument("project_dir", help="Existing project directory")
+    train_parser.add_argument(
+        "--dataset-dir",
+        default=None,
+        help="Existing audiofolder dataset directory (defaults to <project_dir>/outputs/dataset)",
+    )
+    train_parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to train_config.json inside the project directory",
+    )
+    train_parser.add_argument(
+        "--base-model",
+        default=None,
+        help="Override base Whisper model ID",
+    )
+    train_parser.add_argument(
+        "--epochs",
+        type=int,
+        default=None,
+        help="Override number of training epochs",
+    )
+    train_parser.add_argument(
+        "--lr",
+        type=float,
+        default=None,
+        help="Override learning rate",
     )
 
     return parser
@@ -340,6 +378,32 @@ def _handle_export(args: argparse.Namespace, out: TextIO) -> int:
     return 0
 
 
+def _handle_train(
+    args: argparse.Namespace,
+    trainer_backend: TrainerBackend,
+    out: TextIO,
+) -> int:
+    project_dir = Path(args.project_dir)
+    project = ScriptRepository().load_project(project_dir)
+
+    plan = prepare_training_plan(
+        project_dir,
+        project,
+        dataset_dir=Path(args.dataset_dir) if args.dataset_dir is not None else None,
+        config_path=Path(args.config) if args.config is not None else None,
+        base_model=args.base_model,
+        num_train_epochs=args.epochs,
+        learning_rate=args.lr,
+    )
+    result = trainer_backend.run(plan, progress_cb=lambda msg: out.write(f"{msg}\n"))
+    out.write(
+        f"Training finished (steps={result.global_step}, train_loss={result.train_loss:.4f})\n"
+        f"LoRA adapter: {result.lora_adapter_dir}\n"
+        f"Merged model: {result.merged_model_dir}\n"
+    )
+    return 0
+
+
 def _default_gui_launcher(project_dir: Path | None) -> int:
     from seimon.gui.app import launch_gui
 
@@ -351,6 +415,7 @@ def run_cli(
     *,
     clock: Clock | None = None,
     audio_device: AudioDevice | None = None,
+    trainer_backend: TrainerBackend | None = None,
     inp: TextIO | None = None,
     out: TextIO | None = None,
     err: TextIO | None = None,
@@ -362,6 +427,9 @@ def run_cli(
     stderr = err if err is not None else sys.stderr
     active_clock = clock if clock is not None else SystemClock()
     active_audio = audio_device if audio_device is not None else SoundDeviceAudioDevice()
+    active_trainer = (
+        trainer_backend if trainer_backend is not None else HuggingFaceWhisperLoRATrainer()
+    )
     launcher = gui_launcher if gui_launcher is not None else _default_gui_launcher
 
     parser = build_parser()
@@ -381,6 +449,8 @@ def run_cli(
             return _handle_record(args, active_clock, active_audio, stdin, stdout)
         if args.command == "export":
             return _handle_export(args, stdout)
+        if args.command == "train":
+            return _handle_train(args, active_trainer, stdout)
         parser.print_help(file=stdout)
         return 0
     except SeimonError as exc:

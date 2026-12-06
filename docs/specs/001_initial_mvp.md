@@ -42,9 +42,9 @@
 - [x] 録音中の二重録音開始拒否、未録音発話の再生拒否、デバイスエラー時のエラー表示と状態復帰が動作する
 
 ## 6. ローカル Whisper LoRA 学習（`features/training`）
-- [ ] `train_config.json` を検証し、デフォルト `openai/whisper-large-v3-turbo`・RTX 3090 向け設定（`bf16`/`fp16`, `gradient_checkpointing`）で LoRA パラメータを組み立てられる
-- [ ] ローカル学習実行（`train`）により LoRA アダプタ保存およびマージ済み Hugging Face 形式モデル保存ができる（単体・結合テストは Fake Trainer で高速検証、実機スモークは `@pytest.mark.slow`）
-- [ ] ML 依存未導入時や設定不正時に終了コード `5` / `1` と分かりやすい案内を返す
+- [x] `train_config.json` を検証し、デフォルト `openai/whisper-large-v3-turbo`・RTX 3090 向け設定（`bf16`/`fp16`, `gradient_checkpointing`）で LoRA パラメータを組み立てられる
+- [x] ローカル学習実行（`train`）により LoRA アダプタ保存およびマージ済み Hugging Face 形式モデル保存ができる（単体・結合テストは Fake Trainer で高速検証、実機スモークは `@pytest.mark.slow`）
+- [x] ML 依存未導入時や設定不正時に終了コード `5` / `1` と分かりやすい案内を返す
 
 ## 7. 文字起こし・CER 評価（`features/evaluation`）
 - [ ] レーベンシュタイン距離に基づく CER（文字誤り率）計算とテキスト正規化が単体テストで検証されている

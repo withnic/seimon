@@ -6,6 +6,11 @@ from pathlib import Path
 from typing import Any
 
 from seimon.features.script.model import Utterance, UtteranceStatus
+from seimon.features.training.model import (
+    DEFAULT_BASE_MODEL,
+    DEFAULT_LEARNING_RATE,
+    DEFAULT_NUM_TRAIN_EPOCHS,
+)
 from seimon.gui.controller import GuiController
 from seimon.shared.errors import SeimonError
 
@@ -251,11 +256,56 @@ class SeimonApp:
         self._log_text.configure(yscrollcommand=log_scroll.set)
 
         ml_tab = ttk.Frame(notebook, padding=10)
-        ml_tab.columnconfigure(0, weight=1)
+        ml_tab.columnconfigure(1, weight=1)
         notebook.add(ml_tab, text="学習 / 評価")
 
+        self._train_base_model_var = tk.StringVar(value=DEFAULT_BASE_MODEL)
+        self._train_epochs_var = tk.StringVar(value=str(DEFAULT_NUM_TRAIN_EPOCHS))
+        self._train_lr_var = tk.StringVar(value=str(DEFAULT_LEARNING_RATE))
+        self._train_dataset_var = tk.StringVar(value="")
+        self._train_config_var = tk.StringVar(value="")
+
+        ttk.Label(ml_tab, text="ベースモデル:").grid(
+            row=0, column=0, sticky="w", padx=(0, 6), pady=2
+        )
+        self._entry_base_model = ttk.Entry(ml_tab, textvariable=self._train_base_model_var)
+        self._entry_base_model.grid(row=0, column=1, columnspan=2, sticky="ew", pady=2)
+
+        hyper_frame = ttk.Frame(ml_tab)
+        hyper_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=2)
+        ttk.Label(hyper_frame, text="エポック数:").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        self._entry_epochs = ttk.Entry(hyper_frame, textvariable=self._train_epochs_var, width=8)
+        self._entry_epochs.grid(row=0, column=1, sticky="w", padx=(0, 14))
+        ttk.Label(hyper_frame, text="学習率:").grid(row=0, column=2, sticky="w", padx=(0, 6))
+        self._entry_lr = ttk.Entry(hyper_frame, textvariable=self._train_lr_var, width=12)
+        self._entry_lr.grid(row=0, column=3, sticky="w")
+
+        ttk.Label(ml_tab, text="データセット (任意):").grid(
+            row=2, column=0, sticky="w", padx=(0, 6), pady=2
+        )
+        self._entry_dataset = ttk.Entry(ml_tab, textvariable=self._train_dataset_var)
+        self._entry_dataset.grid(row=2, column=1, sticky="ew", pady=2)
+        self._btn_browse_dataset = ttk.Button(
+            ml_tab,
+            text="選択...",
+            command=self._handle_browse_dataset,
+        )
+        self._btn_browse_dataset.grid(row=2, column=2, padx=(6, 0), pady=2)
+
+        ttk.Label(ml_tab, text="設定 JSON (任意):").grid(
+            row=3, column=0, sticky="w", padx=(0, 6), pady=2
+        )
+        self._entry_config = ttk.Entry(ml_tab, textvariable=self._train_config_var)
+        self._entry_config.grid(row=3, column=1, sticky="ew", pady=2)
+        self._btn_browse_config = ttk.Button(
+            ml_tab,
+            text="選択...",
+            command=self._handle_browse_config,
+        )
+        self._btn_browse_config.grid(row=3, column=2, padx=(6, 0), pady=2)
+
         ml_buttons = ttk.Frame(ml_tab)
-        ml_buttons.grid(row=0, column=0, sticky="w", pady=(0, 8))
+        ml_buttons.grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 6))
 
         self._btn_train = ttk.Button(
             ml_buttons,
@@ -273,8 +323,9 @@ class SeimonApp:
 
         self._ml_notice_var = tk.StringVar(
             value=(
-                "ローカル学習（Phase 5）・CER 評価（Phase 6）は今後のフェーズで有効化されます。\n"
-                "現在は「whisper_lora/ エクスポート」から Google Colab 学習を利用できます。"
+                "ローカル Whisper LoRA 学習を実行できます"
+                "（データセット未指定時は outputs/dataset/ を自動準備）。\n"
+                "CER 評価（Phase 6）は今後のフェーズで有効化されます。"
             )
         )
         ttk.Label(
@@ -282,7 +333,7 @@ class SeimonApp:
             textvariable=self._ml_notice_var,
             justify=tk.LEFT,
             anchor="w",
-        ).grid(row=1, column=0, sticky="ew")
+        ).grid(row=5, column=0, columnspan=3, sticky="ew")
 
     def _append_log(self, message: str) -> None:
         if self._destroyed:
@@ -430,7 +481,18 @@ class SeimonApp:
             if (idle_with_project and self._controller.can_evaluate)
             else tk.DISABLED
         )
-        if self._controller.can_train or self._controller.can_evaluate:
+        train_input_state = tk.DISABLED if blocked else tk.NORMAL
+        for widget in (
+            self._entry_base_model,
+            self._entry_epochs,
+            self._entry_lr,
+            self._entry_dataset,
+            self._btn_browse_dataset,
+            self._entry_config,
+            self._btn_browse_config,
+        ):
+            widget.configure(state=train_input_state)
+        if self._controller.can_evaluate:
             self._ml_notice_var.set("ローカル学習・CER 評価を実行できます。")
 
     def _run_async(
@@ -566,8 +628,65 @@ class SeimonApp:
         except SeimonError as exc:
             self._show_error("次の未録音", str(exc))
 
+    def _handle_browse_dataset(self) -> None:
+        selected = self._filedialog.askdirectory(
+            parent=self._root,
+            title="学習用データセットディレクトリを選択",
+        )
+        if selected:
+            self._train_dataset_var.set(selected)
+
+    def _handle_browse_config(self) -> None:
+        selected = self._filedialog.askopenfilename(
+            parent=self._root,
+            title="train_config.json を選択",
+            filetypes=[("JSON ファイル", "*.json"), ("すべてのファイル", "*.*")],
+        )
+        if selected:
+            self._train_config_var.set(selected)
+
     def _handle_train(self) -> None:
-        self._run_async("ローカル LoRA 学習", self._controller.run_training)
+        base_model = self._train_base_model_var.get().strip() or None
+        epochs_raw = self._train_epochs_var.get().strip()
+        lr_raw = self._train_lr_var.get().strip()
+        dataset_dir = self._train_dataset_var.get().strip() or None
+        config_path = self._train_config_var.get().strip() or None
+
+        try:
+            epochs = int(epochs_raw) if epochs_raw else None
+        except ValueError:
+            self._show_error(
+                "ローカル LoRA 学習", f"エポック数は整数で指定してください: {epochs_raw!r}"
+            )
+            return
+
+        try:
+            lr = float(lr_raw) if lr_raw else None
+        except ValueError:
+            self._show_error("ローカル LoRA 学習", f"学習率は数値で指定してください: {lr_raw!r}")
+            return
+
+        self._run_async(
+            "ローカル LoRA 学習",
+            lambda: self._controller.run_training(
+                dataset_dir=dataset_dir,
+                config_path=config_path,
+                base_model=base_model,
+                epochs=epochs,
+                learning_rate=lr,
+            ),
+            on_success=lambda res: (
+                self._show_info(
+                    "ローカル LoRA 学習完了",
+                    f"学習が完了しました:\n"
+                    f"ステップ数: {res.global_step} / 損失: {res.train_loss:.4f}\n"
+                    f"アダプタ: {res.lora_adapter_dir}\n"
+                    f"マージ済みモデル: {res.merged_model_dir}",
+                )
+                if hasattr(res, "merged_model_dir")
+                else None
+            ),
+        )
 
     def _handle_eval(self) -> None:
         self._run_async("CER 評価", self._controller.run_evaluation)
