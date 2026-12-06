@@ -199,6 +199,13 @@ whisper_lora/
 | `recorded` | スキップ / 録音破棄操作 | スキップ（`skipped`）時は既存の音声ファイルを保持してエクスポート対象外とする。録音破棄（`pending` へ戻す）時は音声ファイルを削除し `audio_relpath = null`, `duration_sec = null`, `recorded_at = null` に戻す。 |
 | `skipped` | 後から録音を実行＆検証通過 | `recorded` に遷移。 |
 
+* **永続化順序と障害時の許容範囲**:
+  * **録音確定 / 録り直し時**: 先に `audio/<id>.wav` を一時ファイル経由で原子的置換し、その後 `project.json` を原子的保存する。WAV 書き込み成功後に `project.json` 保存が失敗した場合、新しい WAV ファイルに対してメタデータが古い（または `pending` の）まま残るずれを許容する（`project.json` が存在しない WAV を参照する不整合を防ぐためであり、同一発話の再録音で修復可能）。
+  * **録音破棄時**: 先に `project.json` を `pending`（音声フィールド `null`）として保存し、その後 `audio/<id>.wav` を削除する。削除失敗時は孤立 WAV が残るのみで、`project.json` が欠損 WAV を参照する不整合を防ぐ。
+* **録音セッション対象決定**:
+  * 引数なし（`--id` / `--from` 省略）の既定再開時は、`status == "pending"` の発話のみを順番に対象とし、途中の `recorded` / `skipped` 発話への意図しない上書きを防ぐ。
+  * 個別録り直しは `--id <id>`、特定 ID 以降の全走査は `--from <id>` を明示指定する。
+
 ### 4.2 エクスポート・学習・評価のデータフロー
 
 1. `Project` から `status == "recorded"` の発話のみを抽出し、元 WAV の実在・AudioSpec・境界内パスを再検証する。

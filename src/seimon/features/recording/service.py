@@ -206,8 +206,4 @@ def resolve_session_utterances(
                 return list(project.utterances[idx:])
         raise ValidationError(f"Utterance ID '{clean_from_id}' does not exist in project")
 
-    for idx, utterance in enumerate(project.utterances):
-        if utterance.status == UtteranceStatus.PENDING:
-            return list(project.utterances[idx:])
-
-    return []
+    return [u for u in project.utterances if u.status == UtteranceStatus.PENDING]

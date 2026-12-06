@@ -216,3 +216,65 @@ def test_sounddevice_audio_device_lazy_import_and_error_translation(
     with pytest.raises(AudioDeviceError) as exc_info:
         device.check_device()
     assert exc_info.value.exit_code == 4
+
+
+def test_wav_repository_rejects_internal_audio_links_preserving_existing_wav(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = WavRepository()
+    project_dir = tmp_path / "project"
+    buf_001 = _make_buffer(0.6, fill_byte=b"\x11\x00")
+    repo.write_wav_atomic(project_dir, "audio/001.wav", buf_001)
+    original_001_bytes = (project_dir / "audio" / "001.wav").read_bytes()
+
+    audio_dir = project_dir / "audio"
+    alias_dir = audio_dir / "alias"
+    try:
+        try:
+            os.symlink(audio_dir, alias_dir, target_is_directory=True)
+        except OSError:
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(alias_dir), str(audio_dir)],
+                check=True,
+                capture_output=True,
+            )
+
+        with pytest.raises(SecurityBoundaryError):
+            repo.write_wav_atomic(project_dir, "audio/alias/001.wav", _make_buffer(0.8))
+        with pytest.raises(SecurityBoundaryError):
+            repo.read_wav_metadata(project_dir, "audio/alias/001.wav")
+        with pytest.raises(SecurityBoundaryError):
+            repo.delete_wav(project_dir, "audio/alias/001.wav")
+        assert (project_dir / "audio" / "001.wav").read_bytes() == original_001_bytes
+    finally:
+        if alias_dir.is_symlink():
+            alias_dir.unlink()
+        elif alias_dir.exists():
+            alias_dir.rmdir()
+
+    target_003 = audio_dir / "003.wav"
+    created_file_symlink = False
+    try:
+        os.symlink(audio_dir / "001.wav", target_003)
+        created_file_symlink = True
+    except OSError:
+        real_is_symlink = Path.is_symlink
+
+        def fake_is_symlink(self: Path) -> bool:
+            if self == target_003:
+                return True
+            return real_is_symlink(self)
+
+        monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+
+    try:
+        with pytest.raises(SecurityBoundaryError):
+            repo.write_wav_atomic(project_dir, "audio/003.wav", _make_buffer(0.8))
+        with pytest.raises(SecurityBoundaryError):
+            repo.read_wav_metadata(project_dir, "audio/003.wav")
+        with pytest.raises(SecurityBoundaryError):
+            repo.delete_wav(project_dir, "audio/003.wav")
+        assert (project_dir / "audio" / "001.wav").read_bytes() == original_001_bytes
+    finally:
+        if created_file_symlink:
+            target_003.unlink(missing_ok=True)

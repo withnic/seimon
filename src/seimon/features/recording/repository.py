@@ -144,6 +144,21 @@ def _cleanup_tmp(tmp_path: Path | None) -> None:
             pass
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or directory junction (Python 3.11 compatible)."""
+    if path.is_symlink():
+        return True
+    is_junction_fn = getattr(path, "is_junction", None)
+    if callable(is_junction_fn) and is_junction_fn():
+        return True
+    if path.exists():
+        resolved = os.path.normcase(str(path.resolve()))
+        expected = os.path.normcase(str(path.parent.resolve() / path.name))
+        if resolved != expected:
+            return True
+    return False
+
+
 class WavRepository:
     """Handles path-guarded atomic WAV file persistence and validation."""
 
@@ -152,8 +167,9 @@ class WavRepository:
         reject_nul_bytes(audio_relpath)
 
         try:
+            project_root = project_dir.resolve()
             audio_root = resolve_within_root(project_dir, "audio")
-            target = resolve_within_root(project_dir, audio_relpath)
+            resolved_target = resolve_within_root(project_dir, audio_relpath)
         except SeimonError:
             raise
         except OSError as exc:
@@ -161,11 +177,30 @@ class WavRepository:
                 f"Cannot access audio path '{audio_relpath}' in '{project_dir}': {exc}"
             ) from exc
 
-        if not target.is_relative_to(audio_root) or target == audio_root:
+        if not resolved_target.is_relative_to(audio_root) or resolved_target == audio_root:
             raise SecurityBoundaryError(
                 f"Audio file path must reside under 'audio/': {audio_relpath}"
             )
-        return target
+
+        raw_target = project_root / Path(audio_relpath)
+        try:
+            current = raw_target
+            while current != project_root:
+                if _is_link_or_junction(current):
+                    raise SecurityBoundaryError(
+                        f"Symlink or junction is not allowed in audio path: {audio_relpath}"
+                    )
+                if current.parent == current:
+                    break
+                current = current.parent
+        except SeimonError:
+            raise
+        except OSError as exc:
+            raise ValidationError(
+                f"Cannot inspect audio path '{audio_relpath}' in '{project_dir}': {exc}"
+            ) from exc
+
+        return raw_target
 
     def write_wav_atomic(
         self,

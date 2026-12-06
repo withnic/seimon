@@ -4,11 +4,14 @@ import io
 import json
 from pathlib import Path
 
+import pytest
+
 from seimon.cli.app import run_cli
 from seimon.features.recording.model import AudioBuffer
 from seimon.features.recording.repository import WavRepository
 from seimon.features.script.model import AudioSpec
-from seimon.shared.errors import AudioDeviceError
+from seimon.features.script.repository import ScriptRepository
+from seimon.shared.errors import AudioDeviceError, ValidationError
 
 
 class FakeClock:
@@ -230,3 +233,131 @@ def test_cli_record_rejects_invalid_and_conflicting_flags(tmp_path: Path) -> Non
         == 1
     )
     assert "Error:" in err2.getvalue()
+
+
+def test_cli_record_rejects_short_take_without_crashing_session(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("一発話目\n", encoding="utf-8")
+    project_dir = tmp_path / "project"
+    clock = FakeClock()
+    assert run_cli(["init", str(project_dir), "--script", str(script_file)], clock=clock) == 0
+
+    bad_take = _pcm(0.1, b"\x09\x00")
+    good_take = _pcm(1.0, b"\x02\x00")
+    device = FakeAudioDevice([bad_take, good_take])
+    out = io.StringIO()
+    err = io.StringIO()
+
+    code = run_cli(
+        ["record", str(project_dir)],
+        clock=clock,
+        audio_device=device,
+        inp=io.StringIO("\n\n\n\nn\n"),
+        out=out,
+        err=err,
+    )
+    assert code == 0
+    assert err.getvalue() == ""
+    assert "Recording rejected:" in out.getvalue()
+
+    manifest = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
+    u1 = manifest["utterances"][0]
+    assert u1["status"] == "recorded"
+    assert u1["duration_sec"] == 1.0
+    assert u1["retake_count"] == 0
+
+    loaded_001, _ = WavRepository().read_wav(project_dir, "audio/001.wav")
+    assert loaded_001 == good_take
+
+
+def test_cli_record_discard_updates_manifest_before_deleting_wav(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("一発話目\n", encoding="utf-8")
+    project_dir = tmp_path / "project"
+    clock = FakeClock()
+    assert run_cli(["init", str(project_dir), "--script", str(script_file)], clock=clock) == 0
+
+    good_take = _pcm(1.0, b"\x03\x00")
+    assert (
+        run_cli(
+            ["record", str(project_dir)],
+            clock=clock,
+            audio_device=FakeAudioDevice([good_take]),
+            inp=io.StringIO("\n\nn\n"),
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        == 0
+    )
+    wav_path = project_dir / "audio" / "001.wav"
+    assert wav_path.is_file()
+
+    # If save_project fails during discard, existing WAV must remain intact
+    def fail_save(*_args: object, **_kwargs: object) -> None:
+        raise ValidationError("Simulated manifest save failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(ScriptRepository, "save_project", fail_save)
+        err_fail = io.StringIO()
+        code_fail = run_cli(
+            ["record", str(project_dir), "--id", "001"],
+            clock=clock,
+            audio_device=FakeAudioDevice([]),
+            inp=io.StringIO("d\n"),
+            out=io.StringIO(),
+            err=err_fail,
+        )
+        assert code_fail == 1
+        assert wav_path.is_file()
+
+    # Normal discard resets manifest fields and deletes WAV
+    code_ok = run_cli(
+        ["record", str(project_dir), "--id", "001"],
+        clock=clock,
+        audio_device=FakeAudioDevice([]),
+        inp=io.StringIO("d\nq\n"),
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    assert code_ok == 0
+    assert not wav_path.exists()
+
+    manifest = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
+    u1 = manifest["utterances"][0]
+    assert u1["status"] == "pending"
+    assert u1["audio_relpath"] is None
+    assert u1["duration_sec"] is None
+    assert u1["recorded_at"] is None
+
+
+def test_cli_record_stops_stream_on_interrupt_during_capture(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("一発話目\n", encoding="utf-8")
+    project_dir = tmp_path / "project"
+    clock = FakeClock()
+    assert run_cli(["init", str(project_dir), "--script", str(script_file)], clock=clock) == 0
+
+    class InterruptOnSecondRead(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self._calls = 0
+
+        def readline(self, size: int = -1) -> str:
+            self._calls += 1
+            if self._calls == 1:
+                return "\n"
+            raise KeyboardInterrupt
+
+    device = FakeAudioDevice([_pcm(1.0)])
+    with pytest.raises(KeyboardInterrupt):
+        run_cli(
+            ["record", str(project_dir)],
+            clock=clock,
+            audio_device=device,
+            inp=InterruptOnSecondRead(),
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+    assert device._recording is False

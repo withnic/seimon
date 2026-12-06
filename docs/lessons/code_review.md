@@ -6,6 +6,10 @@
 - サイズ上限付きファイル読み込み → `stat().st_size` で事前検査してから全体を読むのではなく、`open(..., "rb")` で `上限 + 1` バイトだけ読んでサイズ判定し、TOCTOU による超過読み込みを防ぐこと。
 - `project.json` の新規作成（`init` 等） → `exists()` 確認後に `os.replace` するのではなく、一時ファイル書き出し後に `os.link` を使い、`FileExistsError` 以外の `OSError`（Windows FAT/exFAT の `EINVAL` 等も含む）はすべて `open(..., "x")` 確保＋`os.replace` へフォールバックすること。
 - `project.json` の読み込み検証 → `audio_spec` の既定値（16000 Hz / 1 ch / 2 bytes）一致、発話 `id` 形式（`^[0-9]{3,}$`）、および `status` と付随フィールド（`recorded` は必須非 null、`pending` は null 必須）の整合を検証し、後続フェーズのパス構築や集計の不整合を入口で防ぐこと。
+- 対話録音セッションでのテイク検証失敗 → 録音直後の `ValidationError`（短すぎ・長すぎ等）はセッション全体を終了コード `1` で落とさず、そのテイクだけを破棄して同一発話のメニューへ戻すこと。
+- WAV ファイルと `project.json` の更新順序 → 録音確定時は「WAV 原子的置換 → `project.json` 保存」、録音破棄時は「`project.json` で `pending` 確定 → WAV 削除」の順にし、`project.json` が欠損 WAV を指す不整合を防ぐこと。
+- プロジェクト内サブディレクトリ（`audio/` 等）のパス検証 → `resolve()` がルート内であっても途中のシンボリックリンク／ジャンクションによる別ファイル上書きを防ぐため、親からターゲットまでの各コンポーネントでリンク／ジャンクションを拒否すること。
+- 録音ストリーム等のリソース解放 → 録音開始から停止までの入力待ち区間は `try/finally`（または例外時クリーンアップ）で `stop_recording()` を必ず呼び、中断時にデバイスストリームを開放し漏らさないこと。
 
 ## Core 層のテキスト処理・アーキテクチャ規約
 - Core 層（`service.py` / `model.py`）での行分割 → `str.splitlines()` を使わず `\r\n` / `\r` 正規化後の `split("\n")` を使うこと（`splitlines()` は U+2028・U+0085 等でも行を分けてしまい JSONL/TXT の 1 発話が分断・破損するため）。また `io.StringIO` 回避のために Core へ `io` を import しないこと。

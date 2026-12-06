@@ -21,7 +21,7 @@ from seimon.features.recording.service import (
 from seimon.features.script.repository import ScriptRepository
 from seimon.features.script.service import create_project, parse_script, summarize_project
 from seimon.shared.clock import Clock, SystemClock
-from seimon.shared.errors import SeimonError
+from seimon.shared.errors import SeimonError, ValidationError
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -179,10 +179,11 @@ def _handle_record(
                 out.write(f"Skipped [{utterance.id}].\n")
                 break
             if choice == "d":
-                if utterance.audio_relpath is not None:
-                    wav_repo.delete_wav(project_dir, utterance.audio_relpath)
+                old_relpath = utterance.audio_relpath
                 discard_recording(project, utterance.id, clock)
                 script_repo.save_project(project_dir, project)
+                if old_relpath is not None:
+                    wav_repo.delete_wav(project_dir, old_relpath)
                 out.write(f"Discarded recording for [{utterance.id}].\n")
                 continue
             if choice not in {"", "r"}:
@@ -190,13 +191,24 @@ def _handle_record(
                 continue
 
             audio_device.start_recording(project.audio_spec)
-            stop_line = _prompt_line(inp, out, "Recording... Press Enter to stop: ")
+            try:
+                stop_line = _prompt_line(inp, out, "Recording... Press Enter to stop: ")
+            except BaseException:
+                try:
+                    audio_device.stop_recording()
+                except SeimonError:
+                    pass
+                raise
             buffer = audio_device.stop_recording()
             if stop_line is None:
                 out.write("Recording session paused.\n")
                 return 0
 
-            metadata = validate_audio_buffer(buffer, expected_spec=project.audio_spec)
+            try:
+                metadata = validate_audio_buffer(buffer, expected_spec=project.audio_spec)
+            except ValidationError as exc:
+                out.write(f"Recording rejected: {exc}\n")
+                continue
             out.write(f"Captured {metadata.duration_sec:.2f}s for [{utterance.id}].\n")
 
             saved_or_skipped = False

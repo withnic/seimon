@@ -164,3 +164,14 @@ def test_resolve_session_utterances_handles_id_from_and_resume() -> None:
         resolve_session_utterances(project, target_id="999")
     with pytest.raises(ValidationError):
         resolve_session_utterances(project, from_id="bad")
+
+
+def test_resolve_session_utterances_default_resume_skips_non_pending_in_middle() -> None:
+    clock = FakeClock(["2026-12-06T18:00:00+09:00", "2026-12-06T18:01:00+09:00"])
+    project = create_project(["一", "二", "三", "四"], "demo", "ja", clock)
+    meta = WavMetadata(16000, 1, 2, 16000, 1.0)
+    commit_recording(project, "002", meta, clock)
+    mark_skipped(project, "003", clock)
+
+    resumed = resolve_session_utterances(project)
+    assert [u.id for u in resumed] == ["001", "004"]
