@@ -5,6 +5,15 @@ import sys
 from pathlib import Path
 from typing import TextIO
 
+from seimon.features.export.model import (
+    DEFAULT_BASE_MODEL,
+    DEFAULT_DRIVE_ROOT,
+    DEFAULT_EVAL_RATIO,
+    DEFAULT_SEED,
+    ExportOptions,
+)
+from seimon.features.export.repository import ExportRepository
+from seimon.features.export.service import build_export_plan
 from seimon.features.recording.repository import (
     AudioDevice,
     SoundDeviceAudioDevice,
@@ -75,6 +84,39 @@ def build_parser() -> argparse.ArgumentParser:
         dest="from_id",
         default=None,
         help="Start or resume the recording session from the specified utterance ID",
+    )
+
+    export_parser = subparsers.add_parser(
+        "export",
+        help="Export recorded dataset and Google Colab notebook to whisper_lora/",
+    )
+    export_parser.add_argument("project_dir", help="Existing project directory")
+    export_parser.add_argument(
+        "--out",
+        required=True,
+        help="Destination parent directory where whisper_lora/ will be created",
+    )
+    export_parser.add_argument(
+        "--eval-ratio",
+        type=float,
+        default=DEFAULT_EVAL_RATIO,
+        help=f"Validation split ratio (0.0 < eval_ratio < 0.5, default: {DEFAULT_EVAL_RATIO})",
+    )
+    export_parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help=f"Random seed for deterministic train/validation split (default: {DEFAULT_SEED})",
+    )
+    export_parser.add_argument(
+        "--base-model",
+        default=DEFAULT_BASE_MODEL,
+        help=f"Base Whisper model ID (default: {DEFAULT_BASE_MODEL})",
+    )
+    export_parser.add_argument(
+        "--drive-root",
+        default=DEFAULT_DRIVE_ROOT,
+        help=f"Google Drive root path in Colab notebook (default: {DEFAULT_DRIVE_ROOT})",
     )
 
     return parser
@@ -257,6 +299,33 @@ def _handle_record(
     return 0
 
 
+def _handle_export(args: argparse.Namespace, out: TextIO) -> int:
+    project_dir = Path(args.project_dir)
+    out_dir = Path(args.out)
+
+    project = ScriptRepository().load_project(project_dir)
+    options = ExportOptions(
+        base_model=args.base_model,
+        language=project.language,
+        eval_ratio=args.eval_ratio,
+        seed=args.seed,
+        drive_root=args.drive_root,
+    )
+    plan = build_export_plan(project, options)
+    result = ExportRepository().export_bundle(
+        project_dir,
+        out_dir,
+        plan,
+        expected_spec=project.audio_spec,
+    )
+    out.write(
+        f"Exported whisper_lora bundle to {result.bundle_root} "
+        f"(total={result.total_count}, train={result.train_count}, "
+        f"validation={result.validation_count})\n"
+    )
+    return 0
+
+
 def run_cli(
     argv: list[str] | None = None,
     *,
@@ -287,6 +356,8 @@ def run_cli(
             return _handle_status(args, stdout)
         if args.command == "record":
             return _handle_record(args, active_clock, active_audio, stdin, stdout)
+        if args.command == "export":
+            return _handle_export(args, stdout)
         parser.print_help(file=stdout)
         return 0
     except SeimonError as exc:
