@@ -37,12 +37,12 @@ Core（features/*/model.py, features/*/service.py）  ←──  Infra（feature
 
 ### 共通基盤（`src/seimon/shared/`）
 
-2 つ以上の機能が共有する純粋な基盤のみを配置し、業務ロジックは置かない。
+2 つ以上の機能が共有する純粋な基盤のみを配置し、業務ロジックは置かない。なお、`path_guard.py` と `manifest_io.py` はファイルシステム操作を含む Infra 向け基盤であるため、Core 層（`features/*/service.py`, `features/*/model.py`）からの import を禁止する。
 
 * `errors.py`: ドメイン例外階層（終了コード 1, 3, 4, 5 に対応）
-* `path_guard.py`: ルートディレクトリ境界検証（`resolve()` 後の containment チェック、シンボリックリンク脱出・`..`・NUL バイト拒否）
+* `path_guard.py`: ルートディレクトリ境界検証（`resolve()` 後の containment チェック、シンボリックリンク脱出・`..`・NUL バイト拒否、Infra 層専用）
 * `clock.py`: `Clock` プロトコルとシステム実装（テスト時は偽時計 `FakeClock` を注入し実時間を待たない）
-* `manifest_io.py`: UTF-8（BOM なし）・LF 統一の JSON 原子的読み書きヘルパー
+* `manifest_io.py`: UTF-8（BOM なし）・LF 統一の JSON 原子的読み書きヘルパー（Infra 層専用）
 
 ### Presentation 層（`src/seimon/gui/` と `src/seimon/cli/`）の責務
 
@@ -54,7 +54,7 @@ Core（features/*/model.py, features/*/service.py）  ←──  Infra（feature
 `docs/design/04_architecture_rules.md` §5 D に基づき、標準ライブラリの `ast` を用いて以下を強制検査する（`@pytest.mark.slow` は付けない）：
 
 1. **Core 検査対象**: `src/seimon/features/*/service.py`, `src/seimon/features/*/model.py`（および `core/**/*.py` がある場合はそれも対象）。検査対象合計 0 件で失敗させる。
-2. **Core 禁止 import**: `os`, `sys`, `subprocess`, `pathlib`, `shutil`, `io`, `socket`, `http`, `urllib`, `sqlite3`, `requests`, `httpx`, `argparse`, `click`, `typer`, `importlib`, `tkinter`, `sounddevice`, `numpy`, `wave`, `torch`, `transformers`, `peft`, `datasets`, `accelerate` と各サブモジュール、およびプロジェクト内の `cli`, `gui`, 各機能の `repository.py`。組み込み関数 `print(...)`, `open(...)`, `__import__(...)` の直接呼び出しも禁止。
+2. **Core 禁止 import**: `os`, `sys`, `subprocess`, `pathlib`, `shutil`, `io`, `socket`, `http`, `urllib`, `sqlite3`, `requests`, `httpx`, `argparse`, `click`, `typer`, `importlib`, `tkinter`, `sounddevice`, `numpy`, `wave`, `torch`, `transformers`, `peft`, `datasets`, `accelerate` と各サブモジュール、およびプロジェクト内の `cli`, `gui`, 各機能の `repository.py`, `seimon.shared.path_guard`, `seimon.shared.manifest_io`。組み込み関数 `print(...)`, `open(...)`, `__import__(...)` の直接呼び出しも禁止。
 3. **Presentation 検査対象**: `src/seimon/cli/**/*.py`, `src/seimon/gui/**/*.py`。
 4. **Presentation 禁止 import**: `sqlite3`, `subprocess`, `torch`, `transformers`, `peft`, `datasets`, `accelerate`, `sounddevice` と各サブモジュール（必ず Infra を通す）。
 
@@ -112,9 +112,11 @@ seimon/
   * プロジェクト内の音声読み書き・削除・エクスポート出力・モデル保存はすべて `shared/path_guard.py` 経由でベースディレクトリ配下であることを検証する。
   * 読み込み専用ユーザー指定ファイル（入力台本・外部参照 JSON）も、存在チェック・UTF-8 検証・サイズ上限チェック（例: 台本 10MB 上限）を通して読み込む。
   * シンボリックリンクによるルート外脱出および `..` による親ディレクトリ参照を拒否する。
+  * `train_colab.ipynb` 生成時は `drive_root` 等をバリデーションのうえ `json.dumps()` で埋め込み、生文字列補間によるコードインジェクションを防止する。
 * **OS / Colab 環境差異**:
   * Windows のパス区切り `\` が `metadata.csv` や `project.json` に混入しないよう、相対パス記録は必ず `.as_posix()` で `/` に統一する。
   * 生成するすべてのテキスト・CSV・JSON・`.ipynb` は UTF-8（BOM なし）・LF（`\n`）で書き出す。
+  * `sounddevice` は PortAudio 未導入環境（CI / ヘッドレス等）での import 時クラッシュを防ぐため、`features/recording/repository.py` の `SoundDeviceAudioDevice` メソッド内で遅延 import し、`OSError` / `ImportError` を `AudioDeviceError`（終了コード `4`）へ変換する。
   * GUI のヘッドレス環境（CI やディスプレイなし環境）でもインポート時にクラッシュしないよう、GUI フレームワーク `tkinter` の起動とウィンドウ生成は実行時のみに行い、ロジックテストはモック可能にする。
 * **機密保護**:
   * Hugging Face トークンや Google Drive 認証情報を設定ファイル・コード・ログに保存しない。

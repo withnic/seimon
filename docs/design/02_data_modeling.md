@@ -27,6 +27,7 @@
 │   ├── 001.wav           # 16kHz / mono / 16-bit PCM WAV
 │   └── 002.wav
 └── outputs/              # ローカル学習・評価の出力先
+    ├── dataset/          # ローカル学習・評価用に自動準備される dataset（metadata.csv + audio/）
     ├── lora_adapter/     # PEFT LoRA アダプタ重み
     ├── merged_model/     # アダプタをマージした Hugging Face 形式モデル
     └── eval_report.json  # 評価結果レポート
@@ -87,7 +88,7 @@ whisper_lora/
 
 * **`dataset/metadata.csv`**:
   * ヘッダ: `file_name,transcription,split`（UTF-8・LF・最小限クオート）。
-  * `file_name` は Hugging Face `datasets.load_dataset("audiofolder", data_dir="dataset")` がそのまま解決できるよう、`metadata.csv` からの POSIX 相対パス（例: `audio/001.wav`）を使用する（OS が Windows でも `/` 区切り固定）。
+  * `file_name` は Hugging Face `datasets.load_dataset("audiofolder", data_dir="dataset")` がそのまま解決できるよう、`metadata.csv` からの POSIX 相対パス（例: `audio/001.wav`）を使用する（OS が Windows でも `/` 区切り固定）。なお、`audiofolder` ローダーは `metadata.csv` の `split` 列で自動分割せず全件を `"train"` split として読み込むため、学習・評価コード側で `split` 列によるフィルタ（`train` / `validation`）を行う。
   * `split` は `train` または `validation`（`eval_ratio` と固定シードにより決定論的に割り当て）。
 * **`train_config.json`** スキーマ例:
 
@@ -124,7 +125,45 @@ whisper_lora/
 
 * **`train_colab.ipynb`**:
   * `nbformat: 4`, `nbformat_minor: 5` の有効な Jupyter Notebook JSON。
-  * セル構成: (1) 概要 Markdown、(2) Google Drive マウント＆パス確認（`/content/drive/MyDrive/whisper_lora`）、(3) 依存パッケージインストール（`transformers`, `peft`, `datasets`, `accelerate`, `soundfile`, `librosa`, `jiwer` 等）、(4) `train_config.json` と `dataset/metadata.csv` 読み込み（`audiofolder` 互換）、(5) Whisper LoRA 学習ループ（VRAM に応じて `bf16`/`fp16` 自動判定）、(6) アダプタ保存およびマージ済みモデルの `outputs/merged_model/` 保存＋簡易推論確認。
+  * セル構成: (1) 概要 Markdown、(2) Google Drive マウント＆パス確認（`/content/drive/MyDrive/whisper_lora`）、(3) 依存パッケージインストール（`transformers`, `peft`, `datasets`, `accelerate`, `soundfile`, `librosa`, `jiwer` 等）、(4) `train_config.json` と `dataset/metadata.csv` 読み込み（`audiofolder` 互換 + `split` 列フィルタ）、(5) Whisper LoRA 学習ループ（VRAM に応じて `bf16`/`fp16` 自動判定）、(6) アダプタ保存およびマージ済みモデルの `outputs/merged_model/` 保存＋簡易推論確認。
+  * `drive_root` 等の設定値はバリデーション後に `json.dumps()` 経由でコードセルへ安全に埋め込み、生文字列補間によるコードインジェクションを防止する。
+
+### 2.4 `outputs/eval_report.json` スキーマ（`version: 1`）
+
+```json
+{
+  "version": 1,
+  "created_at": "2026-12-06T17:10:00+09:00",
+  "language": "ja",
+  "target_summary": {
+    "model_id": "outputs/merged_model",
+    "sample_count": 2,
+    "mean_cer": 0.05,
+    "corpus_cer": 0.045
+  },
+  "base_summary": {
+    "model_id": "openai/whisper-large-v3-turbo",
+    "sample_count": 2,
+    "mean_cer": 0.15,
+    "corpus_cer": 0.14
+  },
+  "cer_delta": -0.095,
+  "samples": [
+    {
+      "utterance_id": "001",
+      "audio_relpath": "audio/001.wav",
+      "reference": "おはようございます。",
+      "hypothesis": "おはようございます。",
+      "cer": 0.0,
+      "base_hypothesis": "おはようございます",
+      "base_cer": 0.1
+    }
+  ]
+}
+```
+
+* `base_summary`、`base_hypothesis`、`base_cer`、`cer_delta` はベースモデル比較を行わない場合 `null` とする。
+* `cer_delta` は `target_summary.corpus_cer - base_summary.corpus_cer` とし、負値がベースモデルからの改善（CER 低下）を表す。
 
 ## 3. バリデーション・セキュリティ制約
 
@@ -135,13 +174,16 @@ whisper_lora/
 * **拒否する入力（パストラバーサル / コマンドインジェクション / 境界外値）**:
   * プロジェクトルート外または出力先ルート外を指す相対パス（`..`）・絶対パス混入・シンボリックリンクによるルート外脱出・NUL バイト `\0` を含むパス。
   * 発話数 0 件の台本、ID 重複、許可外拡張子の台本。
+  * 既存 `project.json` があるディレクトリへの `init` 上書き実行（`ValidationError` 終了コード `1` で拒否）。
+  * `project.json` 読み込み時は `version == 1`・ID 重複・不正 `status`・`audio_relpath` の `path_guard` 境界検証を実施する（スキーマ破損は終了コード `1`、パス境界違反は終了コード `3`）。
+  * `drive_root` は `/` 始まりの非空 POSIX パスとし、制御文字・NUL バイト・`..` セグメントを禁止する。
   * エクスポート時に録音済み発話が 2 件未満（`train` と `validation` を各 1 件以上確保できないためエラーとする）。
   * CSV 出力における数式インジェクション対策は不要（学習用書き起こし本文を改変すると正解ラベルが壊れるため、書き起こし本文は改変せず標準 CSV エスケープのみ行う）。ただし `file_name` には `audio/<id>.wav` 以外の文字列を許可しない。
   * 学習パラメータの境界外値（`learning_rate <= 0`, `num_train_epochs < 1`, `lora.r < 1`, `0.0 < eval_ratio < 0.5` の範囲外など）。
 * **デフォルト値・NULL / 空値の扱い**:
   * 未録音の発話: `status = "pending"`, `audio_relpath = null`, `duration_sec = null`, `recorded_at = null`, `retake_count = 0`。
   * スキップされた発話: `status = "skipped"`（後から録音して `recorded` に復帰可能）。
-  * `project_name` 省略時は台本ファイル名（拡張子なし）をサニタイズして採用。
+  * `project_name` 省略時は台本ファイル名（拡張子なし）をサニタイズして採用し、サニタイズ後に空になった場合は `"seimon_project"` へフォールバックする。
 
 ## 4. 状態遷移・処理フロー
 
@@ -152,16 +194,16 @@ whisper_lora/
 | `pending` | 録音完了＆WAV 仕様検証通過（`0.2s <= duration <= 30.0s`） | `recorded` に遷移。一時ファイルへ書き出し後に `audio/<id>.wav` へ原子的置換し、`audio_relpath`, `duration_sec`, `recorded_at` を更新。`retake_count` は `0` のまま。 |
 | `pending` | スキップ操作 | `skipped` に遷移。エクスポート対象外。 |
 | `recorded` | 個別録り直し完了＆WAV 仕様検証通過 | `recorded` のまま、`audio/<id>.wav` を一時ファイル経由で原子的に上書きし、`retake_count += 1`、`duration_sec`, `recorded_at` を更新。録音途中キャンセルや失敗時は旧 WAV を保持する。 |
-| `recorded` | スキップ / 録音破棄操作 | `skipped`（または削除して `pending`）へ戻せる。破棄時は音声ファイルを削除し `audio_relpath = null`, `duration_sec = null` に戻す。 |
+| `recorded` | スキップ / 録音破棄操作 | スキップ（`skipped`）時は既存の音声ファイルを保持してエクスポート対象外とする。録音破棄（`pending` へ戻す）時は音声ファイルを削除し `audio_relpath = null`, `duration_sec = null`, `recorded_at = null` に戻す。 |
 | `skipped` | 後から録音を実行＆検証通過 | `recorded` に遷移。 |
 
 ### 4.2 エクスポート・学習・評価のデータフロー
 
 1. `Project` から `status == "recorded"` の発話のみを抽出し、元 WAV の実在・AudioSpec・境界内パスを再検証する。
 2. 固定シード `seed` と `eval_ratio` で決定論的に `train` / `validation` に分割する（両 split に最低 1 件保証）。
-3. 一時出力または直接出力先ディレクトリへ `dataset/audio/<id>.wav` をコピーし、`dataset/metadata.csv`、`train_config.json`、`train_colab.ipynb` を書き出す。
-4. ローカル学習（`training`）は `dataset/metadata.csv` と `train_config.json` を入力に LoRA 学習を行い、`outputs/lora_adapter/` と `outputs/merged_model/` を出力する。
-5. 評価（`evaluation`）は `validation` 分割に対して推論し、`outputs/eval_report.json` に CER とサンプルごとの比較結果を保存する。
+3. 一時出力または直接出力先ディレクトリへ `dataset/audio/<id>.wav` をコピーし、`dataset/metadata.csv`、`train_config.json`、`train_colab.ipynb` を書き出す。再エクスポート時に既存 `<out_dir>/whisper_lora/` がある場合は、`path_guard` 境界内で `metadata.csv` / `train_config.json` / `train_colab.ipynb` を更新し、今回の出力対象外の古い `.wav` を `dataset/audio/` から除去して整合性を保つ。
+4. ローカル学習（`training`）は `--dataset-dir` 省略時に `<project_dir>/outputs/dataset/` を既定として自動準備・利用し、`dataset/metadata.csv` と `train_config.json` を入力に LoRA 学習を行って `outputs/lora_adapter/` と `outputs/merged_model/` を出力する。
+5. 評価（`evaluation`）は `--dataset-dir` 省略時に `<project_dir>/outputs/dataset/`（未生成時は `project.json` からの決定論的分割）の `validation` 分割に対して推論し、`outputs/eval_report.json` に CER とサンプルごとの比較結果を保存する。
 
 ## 5. エラー方針・終了コード
 

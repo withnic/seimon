@@ -53,11 +53,7 @@
 * `tests/test_architecture.py` が `src/seimon/gui/*.py` の禁止 import（`sqlite3`, `subprocess`, `sounddevice`, `torch` 等）違反がないことを確認する。
 
 ## 5. 完了条件
-1. 以下のコマンドがすべてエラー 0 で通過すること:
-   * `uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify ruff format --check .`
-   * `uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify ruff check .`
-   * `uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify pytest -m "not slow"`
-   * `reifu hook verify`
+1. 実装中は変更したモジュールの軽量テスト（例: `uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify pytest -m "not slow" tests/test_<target>.py`）で確認し、仕上げの完了ゲートとして **`reifu hook verify`**（`ruff format --check .`, `ruff check .`, `pytest -m "not slow"`, 機密・個人情報検査を一括実行）を 1 回通してエラー 0 であること。
 2. 3 段階エスカレーション修復ループ（各 Level 最大 3 回・計 9 回上限）。同一エラー 3 回連続または同一出力で打ち切り、最終行に `FAIL_REASON: <試した方針> | <失敗の直接原因>` を出力する。全 3 段階で未解決の場合は `BLOCKED_REPORT.md` を作成して終了する。
 3. テスト改ざん禁止（アサーション緩和・削除・スキップ禁止、`test_architecture.py` の検査緩和禁止）。
 4. 不要な一時ファイルや検証用ゴミを残さず、**`git commit` は実行しない**こと。

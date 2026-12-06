@@ -31,7 +31,7 @@
   * スキップ処理（`status = "skipped"`）および録音破棄処理（`status = "pending"`, `audio_relpath = null`, `duration_sec = null`, `recorded_at = null`）。
   * セッション開始位置解決: `--id <id>` 指定時は該当発話のみ対象、`--from <id>` 指定時はその ID 以降、省略時は最初の未録音（`pending`）発話から再開する。
 * `repository.py`:
-  * `AudioDevice` プロトコル（録音開始/停止またはブロッキング録音、再生、デバイス確認）と `SoundDeviceAudioDevice` 実装（実録音・再生に失敗した場合は `AudioDeviceError` 終了コード `4` を送出）。
+  * `AudioDevice` プロトコル（録音開始/停止またはブロッキング録音、再生、デバイス確認）と `SoundDeviceAudioDevice` 実装（PortAudio 未導入環境での import 時クラッシュを防ぐため `sounddevice` はメソッド内で遅延 import し、`OSError` / `ImportError` や実録音・再生失敗時は `AudioDeviceError` 終了コード `4` を送出）。
   * 標準 `wave` モジュールを用いた 16kHz / 1ch / 16-bit PCM WAV の書き出し・読み込み・ヘッダ検証。
   * **原子的置換**: 録り直し時は `path_guard` でプロジェクト内 `audio/` 配下であることを検証した上で、同一ディレクトリの一時ファイル（例: `003.wav.tmp`）へ書き出してフラッシュ後に `os.replace` で差し替え、録音キャンセルやデバイスエラー時に既存の良質 WAV を壊さないこと。
 
@@ -47,11 +47,7 @@
 * `tests/test_cli_record.py`: `FakeAudioDevice` + モック対話入力で `init → record（録音・再生・個別録り直し・スキップ・中断再開）→ status` を通し、終了コードと `project.json` 更新を検証。
 
 ## 5. 完了条件
-1. 以下のコマンドがすべてエラー 0 で通過すること:
-   * `uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify ruff format --check .`
-   * `uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify ruff check .`
-   * `uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify pytest -m "not slow"`
-   * `reifu hook verify`
+1. 実装中は変更したモジュールの軽量テスト（例: `uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify pytest -m "not slow" tests/test_<target>.py`）で確認し、仕上げの完了ゲートとして **`reifu hook verify`**（`ruff format --check .`, `ruff check .`, `pytest -m "not slow"`, 機密・個人情報検査を一括実行）を 1 回通してエラー 0 であること。
 2. 3 段階エスカレーション修復ループ（各 Level 最大 3 回・計 9 回上限）。同一エラー 3 回連続または同一出力で打ち切り、最終行に `FAIL_REASON: <試した方針> | <失敗の直接原因>` を出力する。全 3 段階で未解決の場合は `BLOCKED_REPORT.md` を作成して終了する。
 3. テスト改ざん禁止（アサーション緩和・削除・スキップ禁止、`test_architecture.py` の検査緩和禁止）。
 4. 不要な一時ファイルや検証用ゴミを残さず、**`git commit` は実行しない**こと。
