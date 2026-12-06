@@ -142,3 +142,4 @@ seimon/
 * `2026-12-06`: **ML 依存（`torch`/`transformers`/`peft`/`datasets`/`accelerate`）を optional extra（`train` / `slow`）に分離** — 録音専用 PC での軽量導入を可能にし、`reifu-verify` の隔離実行テストを数秒以内に保つため。Infra 層でのみ遅延/限定 import する。
 * `2026-12-06`: **エクスポート構造に `whisper_lora/dataset/metadata.csv` + `dataset/audio/001.wav` を採用** — ユーザー指定レイアウトに準拠しつつ、`datasets.load_dataset("audiofolder", data_dir="dataset")` と互換を持たせ、Google Drive `MyDrive/whisper_lora/` へそのままアップロードして `train_colab.ipynb` で学習可能にした。
 * `2026-12-06`: **音声仕様を 16kHz / モノラル / 16-bit PCM WAV・0.2〜30.0 秒に固定** — Whisper の入力仕様と 30 秒コンテキスト窓に一致させ、学習時のリサンプリング誤差・切り詰め事故を防ぐため。
+* `2026-12-06`: **ローカル学習のデータ読み込みで `datasets` の音声自動デコード（`torchcodec`）を回避** — `datasets>=4` の `Audio` デコードは `torchcodec` とシステム FFmpeg に依存し Windows 等の標準 `uv sync --extra train` 環境で失敗するため、検証済み 16kHz/mono/16-bit PCM WAV を `Dataset.from_list` + 標準 `wave` / `numpy` で直接 float32 波形へデコードする。

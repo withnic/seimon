@@ -595,6 +595,7 @@ class GuiController:
                 base_model=base_model,
                 num_train_epochs=epochs,
                 learning_rate=learning_rate,
+                pre_prepare_check=backend.check_available,
             )
             _forward_progress(
                 f"Prepared training plan (model={plan.config.base_model}, "

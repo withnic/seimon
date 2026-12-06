@@ -394,6 +394,7 @@ def _handle_train(
         base_model=args.base_model,
         num_train_epochs=args.epochs,
         learning_rate=args.lr,
+        pre_prepare_check=trainer_backend.check_available,
     )
     result = trainer_backend.run(plan, progress_cb=lambda msg: out.write(f"{msg}\n"))
     out.write(

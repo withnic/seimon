@@ -209,12 +209,14 @@ def test_colab_notebook_structure_and_required_cells() -> None:
         'row["split"] == "validation"',
         "LoraConfig",
         "Seq2SeqTrainer",
+        "decoder_start_token_id",
         "use_reentrant",
         'gradient_checkpointing_kwargs={"use_reentrant": False}',
         "merge_and_unload",
         "outputs/merged_model",
     ):
         assert expected_snippet in all_sources
+    assert "bos_token_id" not in all_sources
 
     # Verify every code cell (excluding IPython magic lines like %pip) is valid Python syntax
     for cell in cells:

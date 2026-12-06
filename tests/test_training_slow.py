@@ -33,7 +33,7 @@ def test_huggingface_whisper_lora_trainer_smoke_cpu(tmp_path: Path) -> None:
     model_dir = tmp_path / "tiny_whisper"
     model_dir.mkdir(parents=True)
 
-    # Build a minimal local Whisper model + processor without network access
+    # Download tiny tokenizer/feature extractor and build a minimal random-weight Whisper model
     base_processor = WhisperProcessor.from_pretrained(
         "openai/whisper-tiny",
         language="ja",
@@ -41,8 +41,11 @@ def test_huggingface_whisper_lora_trainer_smoke_cpu(tmp_path: Path) -> None:
     )
     assert isinstance(base_processor.feature_extractor, WhisperFeatureExtractor)
     assert isinstance(base_processor.tokenizer, WhisperTokenizer)
+    sot_token_id = base_processor.tokenizer.convert_tokens_to_ids("<|startoftranscript|>")
+    assert isinstance(sot_token_id, int)
+    assert sot_token_id != base_processor.tokenizer.bos_token_id
     tiny_config = WhisperConfig(
-        vocab_size=base_processor.tokenizer.vocab_size,
+        vocab_size=len(base_processor.tokenizer),
         num_mel_bins=80,
         d_model=32,
         encoder_layers=1,
@@ -53,7 +56,7 @@ def test_huggingface_whisper_lora_trainer_smoke_cpu(tmp_path: Path) -> None:
         encoder_ffn_dim=64,
         max_source_positions=1500,
         max_target_positions=32,
-        decoder_start_token_id=base_processor.tokenizer.bos_token_id,
+        decoder_start_token_id=sot_token_id,
         bos_token_id=base_processor.tokenizer.bos_token_id,
         eos_token_id=base_processor.tokenizer.eos_token_id,
         pad_token_id=base_processor.tokenizer.pad_token_id,
@@ -86,7 +89,7 @@ def test_huggingface_whisper_lora_trainer_smoke_cpu(tmp_path: Path) -> None:
     )
 
     config = TrainConfig(
-        base_model=str(model_dir),
+        base_model=model_dir.as_posix(),
         language="ja",
         lora=LoraSettings(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=("q_proj", "v_proj")),
         training=TrainingHyperparams(
@@ -114,7 +117,16 @@ def test_huggingface_whisper_lora_trainer_smoke_cpu(tmp_path: Path) -> None:
         dataset_rows=rows,
     )
 
+    adapter_stale = project_dir / "outputs" / "lora_adapter" / "stale.bin"
+    merged_stale = project_dir / "outputs" / "merged_model" / "stale.bin"
+    adapter_stale.parent.mkdir(parents=True, exist_ok=True)
+    merged_stale.parent.mkdir(parents=True, exist_ok=True)
+    adapter_stale.write_bytes(b"stale")
+    merged_stale.write_bytes(b"stale")
+
     result = HuggingFaceWhisperLoRATrainer().run(plan)
     assert result.global_step >= 1
     assert (project_dir / "outputs" / "lora_adapter").is_dir()
     assert (project_dir / "outputs" / "merged_model" / "config.json").is_file()
+    assert not adapter_stale.exists()
+    assert not merged_stale.exists()

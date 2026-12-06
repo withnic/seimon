@@ -28,6 +28,7 @@
 │   └── 002.wav
 └── outputs/              # ローカル学習・評価の出力先
     ├── dataset/          # ローカル学習・評価用に自動準備される dataset（metadata.csv + audio/）
+    ├── checkpoints/      # Seq2SeqTrainer の学習チェックポイント一時保存先
     ├── lora_adapter/     # PEFT LoRA アダプタ重み
     ├── merged_model/     # アダプタをマージした Hugging Face 形式モデル
     └── eval_report.json  # 評価結果レポート

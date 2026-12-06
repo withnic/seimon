@@ -4,11 +4,15 @@ import csv
 import io
 import json
 import os
+import shutil
 import tempfile
+import uuid
 import wave
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
+
+import numpy as np
 
 from seimon.features.export.model import ExportOptions
 from seimon.features.export.service import build_export_plan
@@ -51,6 +55,10 @@ _WAV_HEADER_OVERHEAD_BYTES = 65536
 
 class TrainerBackend(Protocol):
     """Protocol abstracting local Whisper LoRA training execution."""
+
+    def check_available(self) -> None:
+        """Verify that required ML runtime dependencies are importable."""
+        ...
 
     def run(
         self,
@@ -96,11 +104,16 @@ def _reject_links_under(root_resolved: Path, raw_target: Path, label: str) -> No
 
 
 def _resolve_guarded_child(root_dir: Path, relpath: str) -> Path:
-    root_resolved = root_dir.resolve()
-    resolve_within_root(root_dir, relpath)
-    raw_target = root_resolved / Path(relpath)
-    _reject_links_under(root_resolved, raw_target, relpath)
-    return raw_target
+    try:
+        root_resolved = root_dir.resolve()
+        resolve_within_root(root_dir, relpath)
+        raw_target = root_resolved / Path(relpath)
+        _reject_links_under(root_resolved, raw_target, relpath)
+        return raw_target
+    except SeimonError:
+        raise
+    except OSError as exc:
+        raise ValidationError(f"Cannot resolve path '{relpath}' under '{root_dir}': {exc}") from exc
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -245,6 +258,55 @@ def _read_and_validate_wav_bytes(src_path: Path, expected_spec: AudioSpec | None
     return raw_bytes
 
 
+def _read_wav_as_float32(
+    wav_path: Path,
+    expected_spec: AudioSpec | None = None,
+) -> tuple[np.ndarray, int]:
+    """Validate and decode a 16-bit PCM WAV file into normalized float32 mono samples."""
+    raw_bytes = _read_and_validate_wav_bytes(wav_path, expected_spec)
+    try:
+        with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+            sample_rate = wf.getframerate()
+            pcm_bytes = wf.readframes(wf.getnframes())
+    except (OSError, wave.Error, EOFError) as exc:
+        raise ValidationError(f"Invalid WAV file '{wav_path}': {exc}") from exc
+    samples = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0
+    return samples, sample_rate
+
+
+def _replace_dir_safely(staging_dir: Path, target_dir: Path) -> None:
+    """Atomically replace target_dir with staging_dir without leaving stale files."""
+    if _is_link_or_junction(target_dir):
+        raise SecurityBoundaryError(
+            f"Symlink or junction is not allowed at output path: {target_dir}"
+        )
+
+    backup_dir: Path | None = None
+    try:
+        if target_dir.exists():
+            if not target_dir.is_dir():
+                raise ValidationError(f"Output path exists and is not a directory: {target_dir}")
+            backup_dir = target_dir.parent / f".{target_dir.name}.old.{uuid.uuid4().hex[:8]}"
+            target_dir.rename(backup_dir)
+
+        try:
+            staging_dir.rename(target_dir)
+        except OSError:
+            if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+                try:
+                    backup_dir.rename(target_dir)
+                except OSError:
+                    pass
+            raise
+
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir)
+    except SeimonError:
+        raise
+    except OSError as exc:
+        raise ValidationError(f"Failed to replace output directory '{target_dir}': {exc}") from exc
+
+
 def _resolve_config_within_project(project_dir: Path, config_path: Path) -> Path:
     reject_nul_bytes(project_dir)
     reject_nul_bytes(config_path)
@@ -252,36 +314,38 @@ def _resolve_config_within_project(project_dir: Path, config_path: Path) -> Path
     if ".." in config_path.parts:
         raise SecurityBoundaryError(f"Parent traversal ('..') is not allowed: {config_path}")
 
-    root_resolved = project_dir.resolve()
+    try:
+        root_resolved = project_dir.resolve()
 
-    if config_path.is_absolute():
+        if config_path.is_absolute():
+            resolved = ensure_within_root(project_dir, config_path)
+            rel_lexical = resolved.relative_to(root_resolved)
+            _reject_links_under(root_resolved, root_resolved / rel_lexical, str(config_path))
+            if config_path.is_relative_to(project_dir):
+                _reject_links_under(
+                    root_resolved,
+                    root_resolved / config_path.relative_to(project_dir),
+                    str(config_path),
+                )
+            elif config_path.is_relative_to(root_resolved):
+                _reject_links_under(root_resolved, config_path, str(config_path))
+            return resolved
+
+        candidate_in_project = project_dir / config_path
+        has_in_project = candidate_in_project.exists() or candidate_in_project.is_symlink()
+        has_in_cwd = config_path.exists() or config_path.is_symlink()
+
+        if has_in_project or not has_in_cwd:
+            return _resolve_guarded_child(project_dir, config_path.as_posix())
+
         resolved = ensure_within_root(project_dir, config_path)
         rel_lexical = resolved.relative_to(root_resolved)
         _reject_links_under(root_resolved, root_resolved / rel_lexical, str(config_path))
-        if config_path.is_relative_to(project_dir):
-            _reject_links_under(
-                project_dir.resolve(),
-                root_resolved / config_path.relative_to(project_dir),
-                str(config_path),
-            )
-        elif config_path.is_relative_to(root_resolved):
-            _reject_links_under(root_resolved, config_path, str(config_path))
         return resolved
-
-    candidate_in_project = project_dir / config_path
-    try:
-        has_in_project = candidate_in_project.exists() or candidate_in_project.is_symlink()
-        has_in_cwd = config_path.exists() or config_path.is_symlink()
+    except SeimonError:
+        raise
     except OSError as exc:
         raise ValidationError(f"Cannot inspect config path '{config_path}': {exc}") from exc
-
-    if has_in_project or not has_in_cwd:
-        return _resolve_guarded_child(project_dir, config_path.as_posix())
-
-    resolved = ensure_within_root(project_dir, config_path)
-    rel_lexical = resolved.relative_to(root_resolved)
-    _reject_links_under(root_resolved, root_resolved / rel_lexical, str(config_path))
-    return resolved
 
 
 def load_train_config(project_dir: Path, config_path: Path) -> TrainConfig:
@@ -306,6 +370,8 @@ def prepare_local_dataset(
     project_dir: Path,
     project: Project,
     config: TrainConfig,
+    *,
+    pre_write_check: Callable[[], None] | None = None,
 ) -> tuple[Path, tuple[DatasetRowSummary, ...]]:
     """Prepare <project_dir>/outputs/dataset/ from recorded utterances."""
     reject_nul_bytes(project_dir)
@@ -331,6 +397,8 @@ def prepare_local_dataset(
         gradient_checkpointing=config.training.gradient_checkpointing,
     )
     export_plan = build_export_plan(project, export_options)
+    if pre_write_check is not None:
+        pre_write_check()
 
     wav_repo = WavRepository()
     for entry in export_plan.entries:
@@ -474,6 +542,7 @@ def prepare_training_plan(
     base_model: str | None = None,
     num_train_epochs: int | None = None,
     learning_rate: float | None = None,
+    pre_prepare_check: Callable[[], None] | None = None,
 ) -> TrainingPlan:
     """Resolve config, prepare or inspect dataset, and build a validated TrainingPlan."""
     reject_nul_bytes(project_dir)
@@ -492,17 +561,30 @@ def prepare_training_plan(
 
     if dataset_dir is not None:
         rows = load_dataset_rows(dataset_dir, expected_spec=project.audio_spec)
-        resolved_dataset_dir = dataset_dir.resolve()
+        if pre_prepare_check is not None:
+            pre_prepare_check()
+        try:
+            resolved_dataset_dir = dataset_dir.resolve()
+        except OSError as exc:
+            raise ValidationError(
+                f"Cannot resolve dataset directory '{dataset_dir}': {exc}"
+            ) from exc
     else:
         resolved_dataset_dir, rows = prepare_local_dataset(
             project_dir,
             project,
             effective_config,
+            pre_write_check=pre_prepare_check,
         )
+
+    try:
+        resolved_project_dir = project_dir.resolve()
+    except OSError as exc:
+        raise ValidationError(f"Cannot resolve project directory '{project_dir}': {exc}") from exc
 
     return build_training_plan(
         config=effective_config,
-        project_dir=str(project_dir.resolve()),
+        project_dir=str(resolved_project_dir),
         dataset_dir=str(resolved_dataset_dir),
         dataset_rows=rows,
     )
@@ -526,6 +608,10 @@ def _import_ml_dependencies() -> tuple[Any, Any, Any, Any]:
 
 class HuggingFaceWhisperLoRATrainer:
     """TrainerBackend implementation using Hugging Face Transformers + PEFT LoRA."""
+
+    def check_available(self) -> None:
+        """Verify that ML dependencies are installed before preparing/running training."""
+        _import_ml_dependencies()
 
     def run(
         self,
@@ -561,8 +647,7 @@ class HuggingFaceWhisperLoRATrainer:
             bf16_supported=bf16_supported,
         )
 
-        Audio = datasets.Audio
-        load_dataset = datasets.load_dataset
+        Dataset = datasets.Dataset
         LoraConfig = peft.LoraConfig
         get_peft_model = peft.get_peft_model
         Seq2SeqTrainer = transformers.Seq2SeqTrainer
@@ -572,8 +657,9 @@ class HuggingFaceWhisperLoRATrainer:
         WhisperProcessor = transformers.WhisperProcessor
 
         class _DataCollatorSpeechSeq2SeqWithPadding:
-            def __init__(self, processor: Any) -> None:
+            def __init__(self, processor: Any, decoder_start_token_id: int | None) -> None:
                 self.processor = processor
+                self.decoder_start_token_id = decoder_start_token_id
 
             def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
                 input_features = [{"input_features": f["input_features"]} for f in features]
@@ -590,11 +676,10 @@ class HuggingFaceWhisperLoRATrainer:
                     labels_batch.attention_mask.ne(1),
                     -100,
                 )
-                bos_token_id = self.processor.tokenizer.bos_token_id
                 if (
-                    bos_token_id is not None
+                    self.decoder_start_token_id is not None
                     and labels.shape[1] > 0
-                    and (labels[:, 0] == bos_token_id).all().cpu().item()
+                    and (labels[:, 0] == self.decoder_start_token_id).all().cpu().item()
                 ):
                     labels = labels[:, 1:]
                 batch["labels"] = labels
@@ -609,18 +694,31 @@ class HuggingFaceWhisperLoRATrainer:
                     ]
                     _notify(f"step {state.global_step}: " + ", ".join(parts))
 
+        adapter_staging: Path | None = None
+        merged_staging: Path | None = None
         try:
             _notify(f"Loading dataset from {dataset_dir}...")
-            raw_dataset = load_dataset("audiofolder", data_dir=str(dataset_dir))
-            full_split = raw_dataset["train"].cast_column("audio", Audio(sampling_rate=16000))
-            train_raw = full_split.filter(lambda row: row["split"] == "train")
-            eval_raw = full_split.filter(lambda row: row["split"] == "validation")
+            expected_spec = AudioSpec()
+            dataset_rows = load_dataset_rows(dataset_dir, expected_spec=expected_spec)
+            train_records = [
+                {"file_name": row.file_name, "transcription": row.transcription}
+                for row in dataset_rows
+                if row.split == "train"
+            ]
+            eval_records = [
+                {"file_name": row.file_name, "transcription": row.transcription}
+                for row in dataset_rows
+                if row.split == "validation"
+            ]
 
-            if len(train_raw) < 1 or len(eval_raw) < 1:
+            if len(train_records) < 1 or len(eval_records) < 1:
                 raise ValidationError(
                     f"Dataset must contain both train and validation rows "
-                    f"(found train={len(train_raw)}, validation={len(eval_raw)})"
+                    f"(found train={len(train_records)}, validation={len(eval_records)})"
                 )
+
+            train_raw = Dataset.from_list(train_records)
+            eval_raw = Dataset.from_list(eval_records)
 
             _notify(
                 f"Loading Whisper model '{cfg.base_model}' "
@@ -633,10 +731,11 @@ class HuggingFaceWhisperLoRATrainer:
             )
 
             def prepare_sample(batch: dict[str, Any]) -> dict[str, Any]:
-                audio = batch["audio"]
+                wav_path = _resolve_guarded_child(dataset_dir, batch["file_name"])
+                audio_array, sample_rate = _read_wav_as_float32(wav_path, expected_spec)
                 features = processor.feature_extractor(
-                    audio["array"],
-                    sampling_rate=audio["sampling_rate"],
+                    audio_array,
+                    sampling_rate=sample_rate,
                 )
                 batch["input_features"] = features.input_features[0]
                 batch["labels"] = processor.tokenizer(batch["transcription"]).input_ids
@@ -650,6 +749,7 @@ class HuggingFaceWhisperLoRATrainer:
             model.generation_config.task = cfg.task
             model.generation_config.forced_decoder_ids = None
             model.config.use_cache = False
+            decoder_start_token_id = model.config.decoder_start_token_id
 
             if cfg.training.gradient_checkpointing and hasattr(model, "enable_input_require_grads"):
                 model.enable_input_require_grads()
@@ -664,8 +764,8 @@ class HuggingFaceWhisperLoRATrainer:
             model = get_peft_model(model, peft_config)
 
             checkpoints_dir.mkdir(parents=True, exist_ok=True)
-            adapter_dir.mkdir(parents=True, exist_ok=True)
-            merged_dir.mkdir(parents=True, exist_ok=True)
+            adapter_dir.parent.mkdir(parents=True, exist_ok=True)
+            merged_dir.parent.mkdir(parents=True, exist_ok=True)
 
             training_args_kwargs: dict[str, Any] = {
                 "output_dir": str(checkpoints_dir),
@@ -696,7 +796,10 @@ class HuggingFaceWhisperLoRATrainer:
                 model=model,
                 train_dataset=train_dataset,
                 eval_dataset=eval_dataset,
-                data_collator=_DataCollatorSpeechSeq2SeqWithPadding(processor),
+                data_collator=_DataCollatorSpeechSeq2SeqWithPadding(
+                    processor,
+                    decoder_start_token_id,
+                ),
                 processing_class=processor.feature_extractor,
                 callbacks=callbacks,
             )
@@ -705,12 +808,22 @@ class HuggingFaceWhisperLoRATrainer:
             train_output = trainer.train()
 
             _notify(f"Saving LoRA adapter to {adapter_dir}...")
-            model.save_pretrained(str(adapter_dir))
+            adapter_staging = Path(
+                tempfile.mkdtemp(prefix=f".{adapter_dir.name}.staging.", dir=adapter_dir.parent)
+            )
+            model.save_pretrained(str(adapter_staging))
+            _replace_dir_safely(adapter_staging, adapter_dir)
+            adapter_staging = None
 
             _notify(f"Merging LoRA weights and saving model to {merged_dir}...")
             merged_model = model.merge_and_unload()
-            merged_model.save_pretrained(str(merged_dir))
-            processor.save_pretrained(str(merged_dir))
+            merged_staging = Path(
+                tempfile.mkdtemp(prefix=f".{merged_dir.name}.staging.", dir=merged_dir.parent)
+            )
+            merged_model.save_pretrained(str(merged_staging))
+            processor.save_pretrained(str(merged_staging))
+            _replace_dir_safely(merged_staging, merged_dir)
+            merged_staging = None
 
             train_loss = float(getattr(train_output, "training_loss", 0.0))
             global_step = int(getattr(train_output, "global_step", 0))
@@ -727,3 +840,7 @@ class HuggingFaceWhisperLoRATrainer:
             raise
         except Exception as exc:
             raise TrainingRuntimeError(f"Whisper LoRA training failed: {exc}") from exc
+        finally:
+            for staging in (adapter_staging, merged_staging):
+                if staging is not None and staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)

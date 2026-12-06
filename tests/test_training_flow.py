@@ -19,9 +19,14 @@ from seimon.features.script.model import AudioSpec
 from seimon.features.script.repository import ScriptRepository
 from seimon.features.script.service import create_project
 from seimon.features.training.model import TrainConfig, TrainingPlan, TrainingResult
-from seimon.features.training.repository import HuggingFaceWhisperLoRATrainer, ProgressCallback
+from seimon.features.training.repository import (
+    HuggingFaceWhisperLoRATrainer,
+    ProgressCallback,
+    _replace_dir_safely,
+    _resolve_guarded_child,
+)
 from seimon.gui.controller import GuiController
-from seimon.shared.errors import SecurityBoundaryError, TrainingRuntimeError
+from seimon.shared.errors import SecurityBoundaryError, TrainingRuntimeError, ValidationError
 
 
 class FakeClock:
@@ -39,6 +44,9 @@ class FakeTrainerBackend:
     def __init__(self, *, fail_with: Exception | None = None) -> None:
         self.plans: list[TrainingPlan] = []
         self.fail_with = fail_with
+
+    def check_available(self) -> None:
+        return None
 
     def run(
         self,
@@ -301,6 +309,7 @@ def test_missing_ml_dependencies_returns_exit_code_5(
     )
     assert code == 5
     assert "uv sync --extra train" in err.getvalue()
+    assert not (project_dir / "outputs" / "dataset").exists()
 
 
 def test_gui_controller_run_training_with_fake_backend(tmp_path: Path) -> None:
@@ -342,3 +351,60 @@ def test_gui_controller_run_training_with_fake_backend(tmp_path: Path) -> None:
     # Boundary error on invalid config path stays SecurityBoundaryError
     with pytest.raises(SecurityBoundaryError):
         controller.run_training(config_path="../evil.json")
+
+
+def test_replace_dir_safely_removes_stale_files_and_rolls_back_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "lora_adapter"
+    target.mkdir()
+    (target / "stale.bin").write_bytes(b"old")
+
+    staging = tmp_path / ".lora_adapter.staging.1"
+    staging.mkdir()
+    (staging / "adapter_config.json").write_text("{}", encoding="utf-8")
+
+    _replace_dir_safely(staging, target)
+    assert not (target / "stale.bin").exists()
+    assert (target / "adapter_config.json").is_file()
+
+    # Rollback keeps original directory when staging rename fails
+    staging_fail = tmp_path / ".lora_adapter.staging.2"
+    staging_fail.mkdir()
+    (staging_fail / "new.bin").write_bytes(b"new")
+
+    original_rename = Path.rename
+
+    def _fail_staging_rename(self: Path, dst: Path | str) -> Path:
+        if self == staging_fail:
+            raise OSError("simulated cross-device rename failure")
+        return original_rename(self, dst)
+
+    monkeypatch.setattr(Path, "rename", _fail_staging_rename)
+    with pytest.raises(ValidationError, match="Failed to replace output directory"):
+        _replace_dir_safely(staging_fail, target)
+    assert (target / "adapter_config.json").is_file()
+    assert not (target / "new.bin").exists()
+
+
+def test_training_infra_converts_oserror_to_validation_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _create_recorded_project(tmp_path / "proj")
+
+    def _raise_oserror(self: Path, *args: Any, **kwargs: Any) -> Path:
+        raise OSError("simulated filesystem error")
+
+    monkeypatch.setattr(Path, "resolve", _raise_oserror)
+    with pytest.raises(ValidationError, match="Cannot resolve path"):
+        _resolve_guarded_child(project_dir, "outputs/dataset")
+
+    err = io.StringIO()
+    code = run_cli(
+        ["train", str(project_dir), "--dataset-dir", str(tmp_path / "ds")],
+        trainer_backend=FakeTrainerBackend(),
+        out=io.StringIO(),
+        err=err,
+    )
+    assert code == 1
+    assert "Error:" in err.getvalue()

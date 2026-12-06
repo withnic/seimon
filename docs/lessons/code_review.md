@@ -25,3 +25,5 @@
 ## ML・出力契約
 - Whisper + PEFT LoRA + `gradient_checkpointing=True` の学習設定 → `Seq2SeqTrainingArguments` に `gradient_checkpointing_kwargs={"use_reentrant": False}`（またはエンコーダ入力の勾配有効化）を指定すること（既定の `use_reentrant=True` では凍結モデルの入力が勾配を持たず `trainer.train()` 開始時に失敗するため）。
 - Whisper への `language` 受け渡し → プロジェクト側で `ja-JP` 等の地域付きコードを許容する場合でも、`WhisperProcessor` へ渡すエクスポート・学習設定では主言語コード（例: `ja`）へ正規化すること。
+- Whisper 学習データローダの `datasets>=4` 音声デコード → `load_dataset("audiofolder")` + `Audio()` の自動デコードは `torchcodec` と FFmpeg を要求するため、ローカル学習では `Dataset.from_list` と標準 `wave` + `numpy` による 16kHz/mono/16-bit WAV 直接デコードを用いること（`uv sync --extra train` だけで完結させるため）。
+- Whisper Seq2Seq Collator の先頭トークン除去 → `tokenizer.bos_token_id`（`<|endoftext|>`）ではなく `model.config.decoder_start_token_id`（`<|startoftranscript|>`）と `labels[:, 0]` を比較して取り除くこと（`bos_token_id` 判定では先頭が除去されず学習時のデコーダ入力で `<|startoftranscript|>` が二重になり推論とずれるため）。
