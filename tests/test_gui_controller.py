@@ -2,6 +2,7 @@
 
 import csv
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -33,13 +34,22 @@ class FakeAudioDevice:
         *,
         fail_on_start: bool = False,
         fail_on_stop: bool = False,
+        start_entered: threading.Event | None = None,
+        allow_start: threading.Event | None = None,
     ) -> None:
         self._takes = list(takes)
         self._take_index = 0
         self._fail_on_start = fail_on_start
-        self._fail_on_stop = fail_on_stop
+        self.fail_on_stop = fail_on_stop
+        self._start_entered = start_entered
+        self._allow_start = allow_start
         self._recording = False
+        self.stop_calls = 0
         self.played_buffers: list[AudioBuffer] = []
+
+    @property
+    def is_stream_open(self) -> bool:
+        return self._recording
 
     def check_device(self) -> None:
         return None
@@ -47,15 +57,20 @@ class FakeAudioDevice:
     def start_recording(self, audio_spec: AudioSpec) -> None:
         if self._recording:
             raise AudioDeviceError("Already recording")
+        if self._start_entered is not None:
+            self._start_entered.set()
+        if self._allow_start is not None:
+            self._allow_start.wait(timeout=5.0)
         if self._fail_on_start:
             raise AudioDeviceError("Simulated microphone start failure")
         self._recording = True
 
     def stop_recording(self) -> AudioBuffer:
+        self.stop_calls += 1
         if not self._recording:
             raise AudioDeviceError("Not recording")
         self._recording = False
-        if self._fail_on_stop:
+        if self.fail_on_stop:
             raise AudioDeviceError("Simulated microphone stop failure")
         buf = self._takes[min(self._take_index, len(self._takes) - 1)]
         self._take_index += 1
@@ -312,3 +327,147 @@ def test_gui_controller_cancel_and_ml_extension_hooks(tmp_path: Path) -> None:
     assert eval_res == {"corpus_cer": 0.05}
     assert forwarded == ["epoch 1/1", "cer=0.05"]
     assert logs[-2:] == ["epoch 1/1", "cer=0.05"]
+
+
+def test_gui_controller_rejects_stop_while_recording_is_starting(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("起動競合テスト\n", encoding="utf-8")
+    project_dir = tmp_path / "proj"
+
+    start_entered = threading.Event()
+    allow_start = threading.Event()
+    audio_device = FakeAudioDevice(
+        [_pcm(1.0, b"\x05\x00")],
+        start_entered=start_entered,
+        allow_start=allow_start,
+    )
+    controller = GuiController(clock=FakeClock(), audio_device=audio_device)
+    controller.create_project_from_script(project_dir, script_file)
+
+    start_errors: list[BaseException] = []
+    start_results: list[str] = []
+
+    def _run_start() -> None:
+        try:
+            start_results.append(controller.start_recording())
+        except BaseException as exc:
+            start_errors.append(exc)
+
+    worker = threading.Thread(target=_run_start, daemon=True)
+    worker.start()
+
+    assert start_entered.wait(timeout=2.0) is True
+    assert controller.is_busy is True
+    assert controller.is_recording is False
+
+    with pytest.raises(ValidationError, match="not in progress"):
+        controller.stop_recording()
+    with pytest.raises(ValidationError, match="already in progress"):
+        controller.start_recording()
+
+    assert controller.is_busy is True
+    assert controller.is_recording is False
+
+    allow_start.set()
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert start_errors == []
+    assert start_results == ["001"]
+    assert controller.is_recording is True
+    assert controller.is_busy is False
+
+    outcome = controller.stop_recording()
+    assert outcome.utterance_id == "001"
+    assert controller.is_recording is False
+    assert controller.is_busy is False
+
+
+def test_gui_controller_recovers_from_stop_recording_device_error(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("停止エラー回復テスト\n", encoding="utf-8")
+    project_dir = tmp_path / "proj"
+
+    good_buf = _pcm(1.1, b"\x04\x00")
+    retake_buf = _pcm(1.4, b"\x06\x00")
+    audio_device = FakeAudioDevice([good_buf, retake_buf])
+    controller = GuiController(clock=FakeClock(), audio_device=audio_device)
+    controller.create_project_from_script(project_dir, script_file)
+
+    controller.start_recording()
+    first_outcome = controller.stop_recording()
+    assert first_outcome.retake_count == 0
+
+    original_wav_bytes = (project_dir / "audio" / "001.wav").read_bytes()
+    original_project_json = (project_dir / "project.json").read_text(encoding="utf-8")
+
+    audio_device.fail_on_stop = True
+    controller.start_recording()
+    with pytest.raises(AudioDeviceError, match="stop failure"):
+        controller.stop_recording()
+
+    assert controller.is_recording is False
+    assert controller.is_busy is False
+    assert (project_dir / "audio" / "001.wav").read_bytes() == original_wav_bytes
+    assert (project_dir / "project.json").read_text(encoding="utf-8") == original_project_json
+    assert controller.selected_utterance is not None
+    assert controller.selected_utterance.retake_count == 0
+
+    audio_device.fail_on_stop = False
+    controller.start_recording()
+    recovered_outcome = controller.stop_recording()
+    assert recovered_outcome.action == SessionAction.RETAKE
+    assert recovered_outcome.retake_count == 1
+    assert controller.is_recording is False
+    assert controller.is_busy is False
+
+
+def test_gui_controller_cancel_recording_waits_for_start_and_closes_stream(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("終了時キャンセルテスト\n", encoding="utf-8")
+    project_dir = tmp_path / "proj"
+
+    start_entered = threading.Event()
+    allow_start = threading.Event()
+    audio_device = FakeAudioDevice(
+        [_pcm(1.0, b"\x07\x00")],
+        start_entered=start_entered,
+        allow_start=allow_start,
+    )
+    controller = GuiController(clock=FakeClock(), audio_device=audio_device)
+    controller.create_project_from_script(project_dir, script_file)
+
+    start_errors: list[BaseException] = []
+
+    def _run_start() -> None:
+        try:
+            controller.start_recording()
+        except BaseException as exc:
+            start_errors.append(exc)
+
+    worker = threading.Thread(target=_run_start, daemon=True)
+    worker.start()
+
+    assert start_entered.wait(timeout=2.0) is True
+    assert controller.is_busy is True
+    assert controller.is_recording is False
+
+    # While start_recording is still initializing the device, cancel must be a no-op
+    controller.cancel_recording_if_active()
+    assert audio_device.stop_calls == 0
+    assert controller.is_busy is True
+    assert controller.is_recording is False
+
+    allow_start.set()
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert start_errors == []
+    assert controller.is_recording is True
+    assert controller.is_busy is False
+    assert audio_device.is_stream_open is True
+
+    # Once start finishes, cancel cleanly stops and closes the open stream
+    controller.cancel_recording_if_active()
+    assert audio_device.stop_calls == 1
+    assert audio_device.is_stream_open is False
+    assert controller.is_recording is False
+    assert controller.is_busy is False

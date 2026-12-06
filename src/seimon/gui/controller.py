@@ -153,13 +153,28 @@ class GuiController:
         """Whether a CER evaluation runner is registered (Phase 6 hook)."""
         return self._eval_runner is not None
 
+    def set_callbacks(
+        self,
+        *,
+        on_log: Callable[[str], None] | None = None,
+        on_state_change: Callable[[], None] | None = None,
+    ) -> None:
+        """Register or replace UI log and state-change callbacks."""
+        with self._lock:
+            self._on_log = on_log
+            self._on_state_change = on_state_change
+
     def _emit_log(self, message: str) -> None:
-        if self._on_log is not None:
-            self._on_log(message)
+        with self._lock:
+            callback = self._on_log
+        if callback is not None:
+            callback(message)
 
     def _notify_state_change(self) -> None:
-        if self._on_state_change is not None:
-            self._on_state_change()
+        with self._lock:
+            callback = self._on_state_change
+        if callback is not None:
+            callback()
 
     def _guard_idle(self) -> None:
         if self._is_recording:
@@ -333,8 +348,7 @@ class GuiController:
             if self._is_recording:
                 raise ValidationError("Recording is already in progress")
             project, _, utterance = self._require_selected_idle()
-            self._is_recording = True
-            self._recording_utterance_id = utterance.id
+            self._is_busy = True
             audio_spec = project.audio_spec
             target_id = utterance.id
         self._notify_state_change()
@@ -343,10 +357,15 @@ class GuiController:
             self._audio_device.start_recording(audio_spec)
         except Exception:
             with self._lock:
-                self._is_recording = False
-                self._recording_utterance_id = None
+                self._is_busy = False
             self._notify_state_change()
             raise
+
+        with self._lock:
+            self._is_recording = True
+            self._recording_utterance_id = target_id
+            self._is_busy = False
+        self._notify_state_change()
 
         self._emit_log(f"Recording started for [{target_id}]...")
         return target_id
@@ -356,6 +375,8 @@ class GuiController:
         with self._lock:
             if not self._is_recording or self._recording_utterance_id is None:
                 raise ValidationError("Recording is not in progress")
+            if self._is_busy:
+                raise ValidationError("Another operation is already in progress")
             if self._project is None or self._project_dir is None:
                 raise ValidationError("No project is currently loaded")
             project = self._project
@@ -392,8 +413,9 @@ class GuiController:
     def cancel_recording_if_active(self) -> None:
         """Stop any active recording stream cleanly without persisting (for shutdown cleanup)."""
         with self._lock:
-            if not self._is_recording:
+            if not self._is_recording or self._is_busy:
                 return
+            self._is_busy = True
         try:
             self._audio_device.stop_recording()
         except SeimonError:
@@ -402,6 +424,7 @@ class GuiController:
             with self._lock:
                 self._is_recording = False
                 self._recording_utterance_id = None
+                self._is_busy = False
             self._notify_state_change()
 
     def play_selected(self) -> None:

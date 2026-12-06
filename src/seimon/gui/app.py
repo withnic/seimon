@@ -41,6 +41,7 @@ class SeimonApp:
         self._messagebox = messagebox
         self._root = root
         self._destroyed = False
+        self._closing = False
         self._updating_tree = False
 
         self._controller = (
@@ -52,8 +53,10 @@ class SeimonApp:
             )
         )
         if controller is not None:
-            self._controller._on_log = self._on_controller_log
-            self._controller._on_state_change = self._on_controller_state_change
+            self._controller.set_callbacks(
+                on_log=self._on_controller_log,
+                on_state_change=self._on_controller_state_change,
+            )
 
         self._root.title("seimon — Whisper LoRA 音声収録スタジオ")
         self._root.geometry("1040x700")
@@ -74,7 +77,7 @@ class SeimonApp:
             return
         try:
             self._root.after(0, callback)
-        except self._tk.TclError:
+        except (self._tk.TclError, RuntimeError):
             pass
 
     def _on_controller_log(self, message: str) -> None:
@@ -387,17 +390,18 @@ class SeimonApp:
         is_busy: bool,
     ) -> None:
         tk = self._tk
-        idle_with_project = has_project and not is_recording and not is_busy
+        blocked = is_recording or is_busy or self._closing
+        idle_with_project = has_project and not blocked
         idle_with_selected = idle_with_project and selected is not None
 
-        self._btn_new.configure(state=tk.DISABLED if (is_recording or is_busy) else tk.NORMAL)
-        self._btn_open.configure(state=tk.DISABLED if (is_recording or is_busy) else tk.NORMAL)
+        self._btn_new.configure(state=tk.DISABLED if blocked else tk.NORMAL)
+        self._btn_open.configure(state=tk.DISABLED if blocked else tk.NORMAL)
         self._btn_export.configure(state=tk.NORMAL if idle_with_project else tk.DISABLED)
 
         if is_recording:
             self._btn_record.configure(
                 text="録音停止",
-                state=tk.DISABLED if is_busy else tk.NORMAL,
+                state=tk.DISABLED if (is_busy or self._closing) else tk.NORMAL,
             )
         else:
             rec_label = (
@@ -458,16 +462,18 @@ class SeimonApp:
             return
         self._append_log(f"[ERROR] {title}: {message}")
         self._refresh_ui()
+        if self._closing:
+            return
         self._messagebox.showerror(title, message, parent=self._root)
 
     def _show_info(self, title: str, message: str) -> None:
-        if self._destroyed:
+        if self._destroyed or self._closing:
             return
         self._refresh_ui()
         self._messagebox.showinfo(title, message, parent=self._root)
 
     def _handle_tree_select(self, _event: Any) -> None:
-        if self._updating_tree:
+        if self._updating_tree or self._closing:
             return
         selection = self._tree.selection()
         if not selection:
@@ -533,6 +539,8 @@ class SeimonApp:
         )
 
     def _handle_toggle_record(self) -> None:
+        if self._controller.is_busy:
+            return
         if self._controller.is_recording:
             self._run_async("録音停止", self._controller.stop_recording)
         else:
@@ -565,6 +573,35 @@ class SeimonApp:
         self._run_async("CER 評価", self._controller.run_evaluation)
 
     def _on_close(self) -> None:
+        if self._destroyed:
+            return
+        if self._controller.is_busy:
+            if not self._closing:
+                self._closing = True
+                self._append_log("処理中のため終了を待っています...")
+                self._refresh_ui()
+                self._schedule_close_poll()
+            return
+        self._finalize_close()
+
+    def _schedule_close_poll(self) -> None:
+        if self._destroyed:
+            return
+        try:
+            self._root.after(100, self._poll_close)
+        except (self._tk.TclError, RuntimeError):
+            pass
+
+    def _poll_close(self) -> None:
+        if self._destroyed:
+            return
+        if self._controller.is_busy:
+            self._schedule_close_poll()
+            return
+        self._finalize_close()
+
+    def _finalize_close(self) -> None:
+        self._closing = True
         self._destroyed = True
         self._controller.cancel_recording_if_active()
         self._root.destroy()
