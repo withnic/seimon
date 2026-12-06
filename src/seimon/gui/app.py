@@ -5,6 +5,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from seimon.features.evaluation.model import DEFAULT_EVAL_MODEL_RELPATH
 from seimon.features.script.model import Utterance, UtteranceStatus
 from seimon.features.training.model import (
     DEFAULT_BASE_MODEL,
@@ -257,7 +258,7 @@ class SeimonApp:
 
         ml_tab = ttk.Frame(notebook, padding=10)
         ml_tab.columnconfigure(1, weight=1)
-        notebook.add(ml_tab, text="学習 / 評価")
+        notebook.add(ml_tab, text="学習")
 
         self._train_base_model_var = tk.StringVar(value=DEFAULT_BASE_MODEL)
         self._train_epochs_var = tk.StringVar(value=str(DEFAULT_NUM_TRAIN_EPOCHS))
@@ -314,18 +315,10 @@ class SeimonApp:
         )
         self._btn_train.grid(row=0, column=0, padx=(0, 8))
 
-        self._btn_eval = ttk.Button(
-            ml_buttons,
-            text="CER 評価",
-            command=self._handle_eval,
-        )
-        self._btn_eval.grid(row=0, column=1)
-
         self._ml_notice_var = tk.StringVar(
             value=(
                 "ローカル Whisper LoRA 学習を実行できます"
-                "（データセット未指定時は outputs/dataset/ を自動準備）。\n"
-                "CER 評価（Phase 6）は今後のフェーズで有効化されます。"
+                "（データセット未指定時は outputs/dataset/ を自動準備）。"
             )
         )
         ttk.Label(
@@ -334,6 +327,84 @@ class SeimonApp:
             justify=tk.LEFT,
             anchor="w",
         ).grid(row=5, column=0, columnspan=3, sticky="ew")
+
+        eval_tab = ttk.Frame(notebook, padding=8)
+        eval_tab.columnconfigure(1, weight=1)
+        eval_tab.rowconfigure(4, weight=1)
+        notebook.add(eval_tab, text="評価（CER）")
+
+        self._eval_model_var = tk.StringVar(value=DEFAULT_EVAL_MODEL_RELPATH)
+        self._eval_compare_base_var = tk.BooleanVar(value=False)
+        self._eval_base_model_var = tk.StringVar(value=DEFAULT_BASE_MODEL)
+
+        ttk.Label(eval_tab, text="評価モデル:").grid(
+            row=0, column=0, sticky="w", padx=(0, 6), pady=2
+        )
+        self._entry_eval_model = ttk.Entry(eval_tab, textvariable=self._eval_model_var)
+        self._entry_eval_model.grid(row=0, column=1, sticky="ew", pady=2)
+        self._btn_browse_eval_model = ttk.Button(
+            eval_tab,
+            text="選択...",
+            command=self._handle_browse_eval_model,
+        )
+        self._btn_browse_eval_model.grid(row=0, column=2, padx=(6, 0), pady=2)
+
+        self._chk_compare_base = ttk.Checkbutton(
+            eval_tab,
+            text="ベースモデル比較:",
+            variable=self._eval_compare_base_var,
+            command=self._refresh_ui,
+        )
+        self._chk_compare_base.grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        self._entry_eval_base_model = ttk.Entry(eval_tab, textvariable=self._eval_base_model_var)
+        self._entry_eval_base_model.grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
+
+        eval_actions = ttk.Frame(eval_tab)
+        eval_actions.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 4))
+        self._btn_eval = ttk.Button(
+            eval_actions,
+            text="CER 評価を実行",
+            command=self._handle_eval,
+        )
+        self._btn_eval.grid(row=0, column=0, padx=(0, 10))
+
+        self._eval_summary_var = tk.StringVar(value="評価未実行")
+        ttk.Label(
+            eval_tab,
+            textvariable=self._eval_summary_var,
+            justify=tk.LEFT,
+            anchor="w",
+        ).grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+
+        eval_tree_frame = ttk.Frame(eval_tab)
+        eval_tree_frame.grid(row=4, column=0, columnspan=3, sticky="nsew")
+        eval_tree_frame.columnconfigure(0, weight=1)
+        eval_tree_frame.rowconfigure(0, weight=1)
+
+        eval_columns = ("id", "cer", "base_cer", "reference", "hypothesis")
+        self._eval_tree = ttk.Treeview(
+            eval_tree_frame,
+            columns=eval_columns,
+            show="headings",
+            height=5,
+        )
+        self._eval_tree.heading("id", text="ID")
+        self._eval_tree.heading("cer", text="CER")
+        self._eval_tree.heading("base_cer", text="Base CER")
+        self._eval_tree.heading("reference", text="正解テキスト")
+        self._eval_tree.heading("hypothesis", text="認識結果")
+        self._eval_tree.column("id", width=48, anchor="center", stretch=False)
+        self._eval_tree.column("cer", width=64, anchor="e", stretch=False)
+        self._eval_tree.column("base_cer", width=72, anchor="e", stretch=False)
+        self._eval_tree.column("reference", width=160, anchor="w", stretch=True)
+        self._eval_tree.column("hypothesis", width=160, anchor="w", stretch=True)
+        self._eval_tree.grid(row=0, column=0, sticky="nsew")
+
+        eval_scroll = ttk.Scrollbar(
+            eval_tree_frame, orient=tk.VERTICAL, command=self._eval_tree.yview
+        )
+        eval_scroll.grid(row=0, column=1, sticky="ns")
+        self._eval_tree.configure(yscrollcommand=eval_scroll.set)
 
     def _append_log(self, message: str) -> None:
         if self._destroyed:
@@ -490,10 +561,15 @@ class SeimonApp:
             self._btn_browse_dataset,
             self._entry_config,
             self._btn_browse_config,
+            self._entry_eval_model,
+            self._btn_browse_eval_model,
+            self._chk_compare_base,
         ):
             widget.configure(state=train_input_state)
-        if self._controller.can_evaluate:
-            self._ml_notice_var.set("ローカル学習・CER 評価を実行できます。")
+        eval_base_state = (
+            tk.NORMAL if (not blocked and self._eval_compare_base_var.get()) else tk.DISABLED
+        )
+        self._entry_eval_base_model.configure(state=eval_base_state)
 
     def _run_async(
         self,
@@ -688,8 +764,75 @@ class SeimonApp:
             ),
         )
 
+    def _handle_browse_eval_model(self) -> None:
+        selected = self._filedialog.askdirectory(
+            parent=self._root,
+            title="評価するモデルディレクトリを選択",
+        )
+        if selected:
+            self._eval_model_var.set(selected)
+
     def _handle_eval(self) -> None:
-        self._run_async("CER 評価", self._controller.run_evaluation)
+        model_path = self._eval_model_var.get().strip() or None
+        compare_enabled = self._eval_compare_base_var.get()
+        compare_base = self._eval_base_model_var.get().strip() or None if compare_enabled else None
+        dataset_dir = self._train_dataset_var.get().strip() or None
+
+        if compare_enabled and compare_base is None:
+            self._show_error("CER 評価", "比較するベースモデル名またはパスを指定してください。")
+            return
+
+        self._run_async(
+            "CER 評価",
+            lambda: self._controller.run_evaluation(
+                model=model_path,
+                compare_base=compare_base,
+                dataset_dir=dataset_dir,
+            ),
+            on_success=self._on_eval_success,
+        )
+
+    def _on_eval_success(self, result: Any) -> None:
+        if self._destroyed:
+            return
+        if not hasattr(result, "report"):
+            return
+
+        report = result.report
+        target = report.target_summary
+        summary_lines = [
+            f"対象 [{target.model_id}] ({target.sample_count} 件): "
+            f"Corpus CER={target.corpus_cer:.4f} / Mean CER={target.mean_cer:.4f}"
+        ]
+        if report.base_summary is not None and report.cer_delta is not None:
+            base = report.base_summary
+            summary_lines.append(
+                f"ベース [{base.model_id}]: "
+                f"Corpus CER={base.corpus_cer:.4f} / 差分={report.cer_delta:+.4f}"
+            )
+        self._eval_summary_var.set("\n".join(summary_lines))
+
+        for item_id in self._eval_tree.get_children():
+            self._eval_tree.delete(item_id)
+        for sample in report.samples:
+            base_cer_str = f"{sample.base_cer:.4f}" if sample.base_cer is not None else "-"
+            self._eval_tree.insert(
+                "",
+                self._tk.END,
+                iid=sample.utterance_id,
+                values=(
+                    sample.utterance_id,
+                    f"{sample.cer:.4f}",
+                    base_cer_str,
+                    sample.reference,
+                    sample.hypothesis,
+                ),
+            )
+
+        self._show_info(
+            "CER 評価完了",
+            "\n".join(summary_lines) + f"\n保存先: {result.report_path}",
+        )
 
     def _on_close(self) -> None:
         if self._destroyed:

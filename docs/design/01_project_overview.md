@@ -53,9 +53,9 @@
 * **配布・実行形態**:
   * `uv` 管理の独立 Python パッケージ（`src/seimon/`）。`uv run python -m seimon` で GUI 起動、またはサブコマンドで CLI 実行できる。
 * **完了条件（受け入れ基準）**:
-  - [ ] 台本（`.txt` / `.csv` / `.jsonl`）からプロジェクトを初期化し、`project.json` に発話一覧を永続化できる
-  - [ ] デスクトップ GUI（`tkinter`）上でセリフを選択して 16kHz / モノラル / 16-bit PCM WAV で録音・再生・個別録り直し・スキップができ、再起動後に続きから再開できる
-  - [ ] `whisper_lora/`（`dataset/metadata.csv`, `dataset/audio/*.wav`, `train_config.json`, `train_colab.ipynb`）をエクスポートでき、`MyDrive/whisper_lora/` 前提の Colab ノートブックが正しい nbformat v4 JSON として出力される
-  - [ ] ローカル GPU 向け Whisper LoRA 学習（`train`）により LoRA 学習とマージ済み HF モデルの保存ができる（軽量テストはモックで、実機テストは `@pytest.mark.slow` で検証）
-  - [ ] 検証用データに対する文字起こしと CER 算出・ベースモデル比較レポート（`eval`）が動作する
-  - [ ] `docs/design/04_architecture_rules.md` §5 D に基づく `tests/test_architecture.py`、および `ruff format --check` / `ruff check` / `pytest -m "not slow"` がすべてパスする
+  - [x] 台本（`.txt` / `.csv` / `.jsonl`）からプロジェクトを初期化し、`project.json` に発話一覧を永続化できる
+  - [x] デスクトップ GUI（`tkinter`）上でセリフを選択して 16kHz / モノラル / 16-bit PCM WAV で録音・再生・個別録り直し・スキップができ、再起動後に続きから再開できる
+  - [x] `whisper_lora/`（`dataset/metadata.csv`, `dataset/audio/*.wav`, `train_config.json`, `train_colab.ipynb`）をエクスポートでき、`MyDrive/whisper_lora/` 前提の Colab ノートブックが正しい nbformat v4 JSON として出力される
+  - [x] ローカル GPU 向け Whisper LoRA 学習（`train`）により LoRA 学習とマージ済み HF モデルの保存ができる（軽量テストはモックで、実機テストは `@pytest.mark.slow` で検証）
+  - [x] 検証用データに対する文字起こしと CER 算出・ベースモデル比較レポート（`eval`）が動作する
+  - [x] `docs/design/04_architecture_rules.md` §5 D に基づく `tests/test_architecture.py`、および `ruff format --check` / `ruff check` / `pytest -m "not slow"` がすべてパスする

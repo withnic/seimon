@@ -5,6 +5,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from seimon.features.evaluation.model import DEFAULT_EVAL_MODEL_RELPATH
+from seimon.features.evaluation.repository import (
+    HuggingFaceWhisperTranscriber,
+    TranscriberBackend,
+    evaluate_project,
+)
 from seimon.features.export.model import (
     DEFAULT_BASE_MODEL,
     DEFAULT_DRIVE_ROOT,
@@ -47,7 +53,7 @@ from seimon.features.training.repository import (
     prepare_training_plan,
 )
 from seimon.shared.clock import Clock, SystemClock
-from seimon.shared.errors import SeimonError, TrainingRuntimeError, ValidationError
+from seimon.shared.errors import SeimonError, ValidationError
 
 
 def _pick_initial_utterance_id(project: Project) -> str | None:
@@ -72,6 +78,7 @@ class GuiController:
         wav_repo: WavRepository | None = None,
         export_repo: ExportRepository | None = None,
         trainer_backend: TrainerBackend | None = None,
+        transcriber_backend: TranscriberBackend | None = None,
         train_runner: Callable[..., Any] | None = None,
         eval_runner: Callable[..., Any] | None = None,
         on_log: Callable[[str], None] | None = None,
@@ -90,6 +97,11 @@ class GuiController:
         )
         self._trainer_backend: TrainerBackend = (
             trainer_backend if trainer_backend is not None else HuggingFaceWhisperLoRATrainer()
+        )
+        self._transcriber_backend: TranscriberBackend = (
+            transcriber_backend
+            if transcriber_backend is not None
+            else HuggingFaceWhisperTranscriber()
         )
         self._train_runner = train_runner
         self._eval_runner = eval_runner
@@ -159,8 +171,8 @@ class GuiController:
 
     @property
     def can_evaluate(self) -> bool:
-        """Whether a CER evaluation runner is registered (Phase 6 hook)."""
-        return self._eval_runner is not None
+        """Whether CER evaluation is enabled."""
+        return True
 
     def set_callbacks(
         self,
@@ -615,17 +627,18 @@ class GuiController:
     def run_evaluation(
         self,
         *,
+        model: str | Path | None = None,
+        compare_base: str | None = None,
+        dataset_dir: str | Path | None = None,
+        out_path: str | Path | None = None,
         on_progress: Callable[[str], None] | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Extension hook for Phase 6 CER evaluation."""
+        """Evaluate transcription CER against validation split and save eval_report.json."""
         with self._lock:
             project, project_dir = self._require_project_idle()
-            if self._eval_runner is None:
-                raise TrainingRuntimeError(
-                    "CER evaluation is not available yet (scheduled for Phase 6)."
-                )
             runner = self._eval_runner
+            backend = self._transcriber_backend
             self._is_busy = True
         self._notify_state_change()
 
@@ -635,12 +648,44 @@ class GuiController:
                 on_progress(message)
 
         try:
-            return runner(
-                project_dir=project_dir,
-                project=project,
-                on_progress=_forward_progress,
-                **kwargs,
+            if runner is not None:
+                runner_kwargs = dict(kwargs)
+                if model is not None:
+                    runner_kwargs["model"] = model
+                if compare_base is not None:
+                    runner_kwargs["compare_base"] = compare_base
+                if dataset_dir is not None:
+                    runner_kwargs["dataset_dir"] = dataset_dir
+                if out_path is not None:
+                    runner_kwargs["out_path"] = out_path
+                return runner(
+                    project_dir=project_dir,
+                    project=project,
+                    on_progress=_forward_progress,
+                    **runner_kwargs,
+                )
+
+            model_arg = str(model) if model is not None else DEFAULT_EVAL_MODEL_RELPATH
+            result = evaluate_project(
+                project_dir,
+                project,
+                model_path_or_id=model_arg,
+                transcriber=backend,
+                clock=self._clock,
+                compare_base=compare_base,
+                dataset_dir=Path(dataset_dir) if dataset_dir is not None else None,
+                out_path=Path(out_path) if out_path is not None else None,
+                progress_cb=_forward_progress,
             )
+            summary = result.report.target_summary
+            msg = (
+                f"Evaluation finished (samples={summary.sample_count}, "
+                f"corpus_cer={summary.corpus_cer:.4f}, mean_cer={summary.mean_cer:.4f})"
+            )
+            if result.report.cer_delta is not None:
+                msg += f", cer_delta={result.report.cer_delta:+.4f}"
+            _forward_progress(msg)
+            return result
         finally:
             with self._lock:
                 self._is_busy = False

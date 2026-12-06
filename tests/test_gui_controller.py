@@ -11,7 +11,7 @@ from seimon.features.recording.model import AudioBuffer, SessionAction
 from seimon.features.recording.repository import WavRepository
 from seimon.features.script.model import AudioSpec, UtteranceStatus
 from seimon.gui.controller import GuiController
-from seimon.shared.errors import AudioDeviceError, TrainingRuntimeError, ValidationError
+from seimon.shared.errors import AudioDeviceError, ValidationError
 
 
 class FakeClock:
@@ -279,15 +279,15 @@ def test_gui_controller_cancel_and_ml_extension_hooks(tmp_path: Path) -> None:
     script_file.write_text("拡張フック確認\n", encoding="utf-8")
     project_dir = tmp_path / "proj"
 
-    # Default controller has Phase 5 training enabled and Phase 6 evaluation pending
+    # Default controller has Phase 5 training and Phase 6 evaluation enabled
     default_ctrl = GuiController(clock=FakeClock(), audio_device=FakeAudioDevice([_pcm(1.0)]))
     default_ctrl.create_project_from_script(project_dir, script_file)
     assert default_ctrl.can_train is True
-    assert default_ctrl.can_evaluate is False
+    assert default_ctrl.can_evaluate is True
 
     with pytest.raises(ValidationError):
         default_ctrl.run_training()
-    with pytest.raises(TrainingRuntimeError):
+    with pytest.raises(ValidationError):
         default_ctrl.run_evaluation()
 
     # Cancel active recording leaves state clean

@@ -6,6 +6,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
 
+from seimon.features.evaluation.repository import (
+    HuggingFaceWhisperTranscriber,
+    TranscriberBackend,
+    evaluate_project,
+)
 from seimon.features.export.model import (
     DEFAULT_BASE_MODEL,
     DEFAULT_DRIVE_ROOT,
@@ -169,6 +174,32 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Override learning rate",
+    )
+
+    eval_parser = subparsers.add_parser(
+        "eval",
+        help="Run Whisper transcription and CER evaluation on validation split",
+    )
+    eval_parser.add_argument("project_dir", help="Existing project directory")
+    eval_parser.add_argument(
+        "--model",
+        required=True,
+        help="Merged model directory or Hugging Face model ID to evaluate",
+    )
+    eval_parser.add_argument(
+        "--compare-base",
+        default=None,
+        help="Optional base Whisper model ID or path to compare against",
+    )
+    eval_parser.add_argument(
+        "--dataset-dir",
+        default=None,
+        help="Optional dataset directory containing metadata.csv",
+    )
+    eval_parser.add_argument(
+        "--out",
+        default=None,
+        help="Optional output path for eval_report.json (default: outputs/eval_report.json)",
     )
 
     return parser
@@ -405,6 +436,53 @@ def _handle_train(
     return 0
 
 
+def _handle_eval(
+    args: argparse.Namespace,
+    clock: Clock,
+    transcriber_backend: TranscriberBackend,
+    out: TextIO,
+) -> int:
+    project_dir = Path(args.project_dir)
+    project = ScriptRepository().load_project(project_dir)
+
+    result = evaluate_project(
+        project_dir,
+        project,
+        model_path_or_id=args.model,
+        transcriber=transcriber_backend,
+        clock=clock,
+        compare_base=args.compare_base,
+        dataset_dir=Path(args.dataset_dir) if args.dataset_dir is not None else None,
+        out_path=Path(args.out) if args.out is not None else None,
+        progress_cb=lambda msg: out.write(f"{msg}\n"),
+    )
+    report = result.report
+    target = report.target_summary
+    out.write(
+        f"Evaluation Summary (language={report.language}, samples={target.sample_count}):\n"
+        f"  Target [{target.model_id}]: "
+        f"corpus_cer={target.corpus_cer:.4f}, mean_cer={target.mean_cer:.4f}\n"
+    )
+    if report.base_summary is not None and report.cer_delta is not None:
+        base = report.base_summary
+        out.write(
+            f"  Base   [{base.model_id}]: "
+            f"corpus_cer={base.corpus_cer:.4f}, mean_cer={base.mean_cer:.4f}\n"
+            f"  CER Delta (target - base): {report.cer_delta:+.4f}\n"
+        )
+    out.write("Representative samples:\n")
+    for sample in report.samples[:5]:
+        out.write(
+            f"  [{sample.utterance_id}] cer={sample.cer:.4f} "
+            f"ref={sample.reference!r} hyp={sample.hypothesis!r}"
+        )
+        if sample.base_cer is not None and sample.base_hypothesis is not None:
+            out.write(f" (base_cer={sample.base_cer:.4f} base_hyp={sample.base_hypothesis!r})")
+        out.write("\n")
+    out.write(f"Report saved: {result.report_path}\n")
+    return 0
+
+
 def _default_gui_launcher(project_dir: Path | None) -> int:
     from seimon.gui.app import launch_gui
 
@@ -417,6 +495,7 @@ def run_cli(
     clock: Clock | None = None,
     audio_device: AudioDevice | None = None,
     trainer_backend: TrainerBackend | None = None,
+    transcriber_backend: TranscriberBackend | None = None,
     inp: TextIO | None = None,
     out: TextIO | None = None,
     err: TextIO | None = None,
@@ -430,6 +509,9 @@ def run_cli(
     active_audio = audio_device if audio_device is not None else SoundDeviceAudioDevice()
     active_trainer = (
         trainer_backend if trainer_backend is not None else HuggingFaceWhisperLoRATrainer()
+    )
+    active_transcriber = (
+        transcriber_backend if transcriber_backend is not None else HuggingFaceWhisperTranscriber()
     )
     launcher = gui_launcher if gui_launcher is not None else _default_gui_launcher
 
@@ -452,6 +534,8 @@ def run_cli(
             return _handle_export(args, stdout)
         if args.command == "train":
             return _handle_train(args, active_trainer, stdout)
+        if args.command == "eval":
+            return _handle_eval(args, active_clock, active_transcriber, stdout)
         parser.print_help(file=stdout)
         return 0
     except SeimonError as exc:
