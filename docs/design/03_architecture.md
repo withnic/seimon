@@ -33,6 +33,7 @@ Core（features/*/model.py, features/*/service.py）  ←──  Infra（feature
 | **`recording`** | 録音開始/停止・再生・個別録り直し・スキップ UI・`record` コマンド | 録音セッション状態機械・リテイク更新・WAV メタデータ（16kHz/1ch/16bit/0.2〜30s）検証 | `sounddevice` + `numpy` での録音/再生・`wave` による一時ファイル経由の原子的 WAV 保存・削除 |
 | **`export`** | エクスポート先選択・実行 UI・`export` コマンド | `train`/`validation` 決定論的分割・`metadata.csv` 生成・`train_config.json` / `train_colab.ipynb`（nbformat v4 JSON）生成 | `whisper_lora/` ディレクトリ作成・WAV コピー・CSV/JSON/ipynb 書き出し |
 | **`training`** | ローカル学習設定・実行・ログ表示 UI・`train` コマンド | `TrainConfig` バリデーション・データセット件数/パス計画・LoRA 設定組み立て（`torch` 等非依存） | `torch`/`transformers`/`peft`/`datasets` による Whisper LoRA 学習・アダプタ保存・マージ済み HF モデル保存 |
+| **`conversion`** | GGUF 自動変換チェックボックス・既存モデル変換ボタン・`convert` コマンド | HF Config→GGUF メタデータ/`GgmlHParams` 変換・GGUF/GGML テンソル名マッピング・FP16 対象判定・tokenizer.json 抽出 | 純 Python + `numpy` による `.safetensors` 読み込み・Slaney mel filterbank 生成・原子的 GGUF v3 (`.gguf`) / GGML (`.bin`) 書き出し（`pytorch_model.bin` 時のみ `torch` 遅延 import） |
 | **`evaluation`** | 評価実行・CER 比較表表示 UI・`eval` コマンド | 文字起こしテキスト正規化（空白/句読点オプション）・レーベンシュタイン距離による CER 算出・比較集計 | HF Whisper パイプラインによる文字起こし推論・`eval_report.json` 保存 |
 
 ### 共通基盤（`src/seimon/shared/`）
@@ -99,6 +100,7 @@ seimon/
 │       │   ├── recording/       # 録音・再生・個別録り直し・WAV 検証
 │       │   ├── export/          # whisper_lora/ 出力・Colab ipynb 生成
 │       │   ├── training/        # ローカル Whisper LoRA 学習・マージ
+│       │   ├── conversion/      # HF Whisper → GGUF (.gguf) / GGML (.bin) 変換
 │       │   └── evaluation/      # 文字起こし・CER 計算・比較評価
 │       └── shared/              # errors, path_guard, clock, manifest_io
 └── tests/
@@ -144,3 +146,4 @@ seimon/
 * `2026-12-06`: **音声仕様を 16kHz / モノラル / 16-bit PCM WAV・0.2〜30.0 秒に固定** — Whisper の入力仕様と 30 秒コンテキスト窓に一致させ、学習時のリサンプリング誤差・切り詰め事故を防ぐため。
 * `2026-12-06`: **ローカル学習のデータ読み込みで `datasets` の音声自動デコード（`torchcodec`）を回避** — `datasets>=4` の `Audio` デコードは `torchcodec` とシステム FFmpeg に依存し Windows 等の標準 `uv sync --extra train` 環境で失敗するため、検証済み 16kHz/mono/16-bit PCM WAV を `Dataset.from_list` + 標準 `wave` / `numpy` で直接 float32 波形へデコードする。
 * `2026-12-06`: **CER 評価を純粋 Python レーベンシュタイン距離 + NFKC 正規化で実装し、`outputs/dataset/` 未生成時は `project.json` から決定論分割へフォールバック** — Core 層の外部 ML 依存ゼロを維持しつつ、空 `reference` でのゼロ除算回避と `export`/`train` との split 一貫性を保証する。推論バックエンド（`torch` / `transformers` / `soundfile`）は `features/evaluation/repository.py` 内で遅延 import とし、未導入時は終了コード `5` を返す。
+* `2026-12-07`: **HF Whisper → GGUF v3 (`.gguf`, Hex / `transcribe.cpp` 用) および GGML (`.bin`, `whisper.cpp` 用) 変換を純 Python + `numpy` で実装** — Hex 等の `transcribe.cpp` バックエンドが要求する `general.architecture="whisper"`・`stt.whisper.*`・`stt.frontend.*`・`tokenizer.ggml.*`・`enc.*`/`dec.*` レイアウトの GGUF v3 書き出し（32 バイトアラインメント・バルク KV 末尾配置・2 パス streaming 書き出し）を外部 `gguf` / `torch` / `transformers` なしで実装し、`whisper.cpp` 向け GGML `.bin` 出力も `--format ggml` で維持した（`pytorch_model.bin` フォールバック時のみ `torch` を遅延 import）。

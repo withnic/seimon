@@ -29,15 +29,16 @@
 | :---- | :---- | :---- |
 | **In-Scope** | 台本管理 | `.txt`（1 行 1 発話、`#` コメント・空行無視）、`.csv`、`.jsonl` の取り込みと発話単位 ID 採番（`001`〜）、進捗永続化（`project.json`） |
 |  | デスクトップ GUI | Python 標準 `tkinter` による画面操作（台本読み込み、セリフ一覧・状態表示、録音開始/停止、再生確認、選択発話の個別録り直し、エクスポート、ローカル学習・評価の起動とログ表示） |
-|  | 補助 CLI | `python -m seimon`（引数なしで GUI 起動、`gui` / `init` / `status` / `record` / `export` / `train` / `eval` サブコマンド） |
+|  | 補助 CLI | `python -m seimon`（引数なしで GUI 起動、`gui` / `init` / `status` / `record` / `export` / `train` / `convert` / `eval` サブコマンド） |
 |  | 録音・再生 | 16kHz / モノラル / 16-bit signed PCM WAV の録音・再生・原子的ファイル置換（`sounddevice` + 標準 `wave`） |
 |  | Colab エクスポート | `whisper_lora/` 出力（`dataset/metadata.csv`, `dataset/audio/<id>.wav`, `train_config.json`, `train_colab.ipynb`） |
 |  | ローカル学習 | Whisper（デフォルト `openai/whisper-large-v3-turbo`）の LoRA（PEFT）ファインチューニング（RTX 3090 24GB 向け `bf16`/`fp16` + gradient checkpointing）とマージ済み HF モデル保存 |
+|  | GGUF / GGML 変換 | マージ済みまたは既存の Hugging Face Whisper モデル（`.safetensors` / `pytorch_model.bin`）から Hex / `transcribe.cpp` 用 GGUF 形式（`.gguf`, 既定）および `whisper.cpp` 用 GGML 形式（`.bin`）への変換（GUI / `seimon convert` / `seimon train --export-gguf` / `--export-ggml`） |
 |  | 評価 | テスト分割に対する文字起こし・CER 算出、ベースモデルとの比較レポート（JSON + サマリ表示） |
 |  | 対象環境 | Windows 11（メイン）、Python 3.11+（`uv` 管理）。エクスポートされる `whisper_lora/` とノートブックは Google Colab（Linux）互換 |
 | **Out-of-Scope** | Web UI / WebView | ブラウザベース UI・Electron・ローカル HTTP サーバー |
 |  | リアルタイム ASR | ストリーミング文字起こし・常駐マイク音声入力ツール化 |
-|  | モデル変換 | `faster-whisper`（CTranslate2）や GGML/GGUF 形式への変換（将来拡張） |
+|  | モデル変換（その他） | `faster-whisper`（CTranslate2）形式や `quantize` による 4/5/8bit 量子化（将来拡張） |
 |  | Drive API 自動同期 | Google Drive API による自動アップロード（OAuth トークンや機密管理を避けるため、ローカル出力物をユーザーが `MyDrive/` へ配置する運用に限定） |
 |  | フル FT / VAD 分割 | フルファインチューニング、話者分離、長尺音声の自動無音分割（VAD）切り出し |
 
@@ -57,5 +58,6 @@
   - [x] デスクトップ GUI（`tkinter`）上でセリフを選択して 16kHz / モノラル / 16-bit PCM WAV で録音・再生・個別録り直し・スキップができ、再起動後に続きから再開できる
   - [x] `whisper_lora/`（`dataset/metadata.csv`, `dataset/audio/*.wav`, `train_config.json`, `train_colab.ipynb`）をエクスポートでき、`MyDrive/whisper_lora/` 前提の Colab ノートブックが正しい nbformat v4 JSON として出力される
   - [x] ローカル GPU 向け Whisper LoRA 学習（`train`）により LoRA 学習とマージ済み HF モデルの保存ができる（軽量テストはモックで、実機テストは `@pytest.mark.slow` で検証）
+  - [x] マージ済み / 既存の HF Whisper モデルを GGUF（`.gguf`, Hex / `transcribe.cpp` 用）および GGML（`.bin`, `whisper.cpp` 用）へ変換できる（`convert` / `train --export-gguf` / GUI）
   - [x] 検証用データに対する文字起こしと CER 算出・ベースモデル比較レポート（`eval`）が動作する
   - [x] `docs/design/04_architecture_rules.md` §5 D に基づく `tests/test_architecture.py`、および `ruff format --check` / `ruff check` / `pytest -m "not slow"` がすべてパスする

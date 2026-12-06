@@ -2,9 +2,20 @@
 
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from seimon.features.conversion.model import (
+    DEFAULT_CONVERSION_FORMAT,
+    DEFAULT_GGML_DTYPE,
+)
+from seimon.features.conversion.repository import (
+    ConverterBackend,
+    GgmlWhisperConverter,
+    resolve_conversion_paths,
+)
+from seimon.features.conversion.service import build_conversion_plan
 from seimon.features.evaluation.model import DEFAULT_EVAL_MODEL_RELPATH
 from seimon.features.evaluation.repository import (
     HuggingFaceWhisperTranscriber,
@@ -81,8 +92,10 @@ class GuiController:
         export_repo: ExportRepository | None = None,
         trainer_backend: TrainerBackend | None = None,
         transcriber_backend: TranscriberBackend | None = None,
+        converter_backend: ConverterBackend | None = None,
         train_runner: Callable[..., Any] | None = None,
         eval_runner: Callable[..., Any] | None = None,
+        convert_runner: Callable[..., Any] | None = None,
         on_log: Callable[[str], None] | None = None,
         on_state_change: Callable[[], None] | None = None,
     ) -> None:
@@ -105,8 +118,12 @@ class GuiController:
             if transcriber_backend is not None
             else HuggingFaceWhisperTranscriber()
         )
+        self._converter_backend: ConverterBackend = (
+            converter_backend if converter_backend is not None else GgmlWhisperConverter()
+        )
         self._train_runner = train_runner
         self._eval_runner = eval_runner
+        self._convert_runner = convert_runner
         self._on_log = on_log
         self._on_state_change = on_state_change
 
@@ -127,6 +144,7 @@ class GuiController:
         self._last_training_plan: TrainingPlan | None = None
         self._last_training_result: Any | None = None
         self._last_eval_result: Any | None = None
+        self._last_conversion_result: Any | None = None
 
     @property
     def input_devices(self) -> list[AudioDeviceInfo]:
@@ -207,6 +225,11 @@ class GuiController:
     @property
     def can_evaluate(self) -> bool:
         """Whether CER evaluation is enabled."""
+        return True
+
+    @property
+    def can_convert(self) -> bool:
+        """Whether HF Whisper -> GGML conversion is enabled."""
         return True
 
     def set_callbacks(
@@ -698,6 +721,9 @@ class GuiController:
         learning_rate: float | None = None,
         auto_tune: bool = False,
         preset: str | None = None,
+        export_gguf: bool = False,
+        export_ggml: bool = False,
+        ggml_dtype: str = DEFAULT_GGML_DTYPE,
         on_progress: Callable[[str], None] | None = None,
         **kwargs: Any,
     ) -> Any:
@@ -706,6 +732,7 @@ class GuiController:
             project, project_dir = self._require_project_idle()
             runner = self._train_runner
             backend = self._trainer_backend
+            converter = self._converter_backend
             self._is_busy = True
         self._notify_state_change()
 
@@ -731,6 +758,12 @@ class GuiController:
                     runner_kwargs["auto_tune"] = auto_tune
                 if preset is not None:
                     runner_kwargs["preset"] = preset
+                if export_gguf:
+                    runner_kwargs["export_gguf"] = export_gguf
+                    runner_kwargs["ggml_dtype"] = ggml_dtype
+                if export_ggml:
+                    runner_kwargs["export_ggml"] = export_ggml
+                    runner_kwargs["ggml_dtype"] = ggml_dtype
                 result = runner(
                     project_dir=project_dir,
                     project=project,
@@ -763,13 +796,121 @@ class GuiController:
                 f"batch={eff_batch}, warmup={tr.warmup_steps}/{total_steps})"
             )
             result = backend.run(plan, progress_cb=_forward_progress)
+            if export_gguf:
+                _, default_gguf_out = resolve_conversion_paths(
+                    project_dir,
+                    Path(result.merged_model_dir),
+                    None,
+                    output_format="gguf",
+                )
+                conv_plan = build_conversion_plan(
+                    result.merged_model_dir,
+                    str(default_gguf_out),
+                    dtype=ggml_dtype,
+                    output_format="gguf",
+                )
+                conv_result = converter.convert(conv_plan, progress_cb=_forward_progress)
+                result = replace(result, gguf_model_path=conv_result.output_path)
+                with self._lock:
+                    self._last_conversion_result = conv_result
+
+            if export_ggml:
+                _, default_ggml_out = resolve_conversion_paths(
+                    project_dir,
+                    Path(result.merged_model_dir),
+                    None,
+                    output_format="ggml",
+                )
+                conv_plan = build_conversion_plan(
+                    result.merged_model_dir,
+                    str(default_ggml_out),
+                    dtype=ggml_dtype,
+                    output_format="ggml",
+                )
+                conv_result = converter.convert(conv_plan, progress_cb=_forward_progress)
+                result = replace(result, ggml_model_path=conv_result.output_path)
+                with self._lock:
+                    self._last_conversion_result = conv_result
+
             with self._lock:
                 self._last_training_plan = plan
                 self._last_training_result = result
-            _forward_progress(
+            finish_msg = (
                 f"Training finished (steps={result.global_step}, "
-                f"loss={result.train_loss:.4f}, merged={result.merged_model_dir})"
+                f"loss={result.train_loss:.4f}, merged={result.merged_model_dir}"
             )
+            if getattr(result, "gguf_model_path", None) is not None:
+                finish_msg += f", gguf={result.gguf_model_path}"
+            if result.ggml_model_path is not None:
+                finish_msg += f", ggml={result.ggml_model_path}"
+            finish_msg += ")"
+            _forward_progress(finish_msg)
+            return result
+        finally:
+            with self._lock:
+                self._is_busy = False
+            self._notify_state_change()
+
+    def run_conversion(
+        self,
+        *,
+        model_dir: str | Path | None = None,
+        out_path: str | Path | None = None,
+        dtype: str = DEFAULT_GGML_DTYPE,
+        output_format: str = DEFAULT_CONVERSION_FORMAT,
+        on_progress: Callable[[str], None] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Convert an HF Whisper model directory to GGUF (.gguf) or GGML (.bin)."""
+        with self._lock:
+            self._guard_idle()
+            project_dir = self._project_dir
+            runner = self._convert_runner
+            converter = self._converter_backend
+            self._is_busy = True
+        self._notify_state_change()
+
+        def _forward_progress(message: str) -> None:
+            self._emit_log(message)
+            if on_progress is not None:
+                on_progress(message)
+
+        try:
+            if runner is not None:
+                runner_kwargs = dict(kwargs)
+                if model_dir is not None:
+                    runner_kwargs["model_dir"] = model_dir
+                if out_path is not None:
+                    runner_kwargs["out_path"] = out_path
+                runner_kwargs["dtype"] = dtype
+                runner_kwargs["output_format"] = output_format
+                result = runner(
+                    project_dir=project_dir,
+                    on_progress=_forward_progress,
+                    **runner_kwargs,
+                )
+                with self._lock:
+                    self._last_conversion_result = result
+                return result
+
+            model_arg = Path(model_dir) if model_dir is not None else None
+            out_arg = Path(out_path) if out_path is not None else None
+            resolved_model, resolved_out = resolve_conversion_paths(
+                project_dir,
+                model_arg,
+                out_arg,
+                output_format=output_format,
+            )
+            plan = build_conversion_plan(
+                str(resolved_model),
+                str(resolved_out),
+                dtype=dtype,
+                output_format=output_format,
+            )
+            converter.check_available()
+            result = converter.convert(plan, progress_cb=_forward_progress)
+            with self._lock:
+                self._last_conversion_result = result
             return result
         finally:
             with self._lock:

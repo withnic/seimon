@@ -6,6 +6,18 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
 
+from seimon.features.conversion.model import (
+    DEFAULT_CONVERSION_FORMAT,
+    DEFAULT_GGML_DTYPE,
+    SUPPORTED_CONVERSION_FORMATS,
+    SUPPORTED_GGML_DTYPES,
+)
+from seimon.features.conversion.repository import (
+    ConverterBackend,
+    GgmlWhisperConverter,
+    resolve_conversion_paths,
+)
+from seimon.features.conversion.service import build_conversion_plan
 from seimon.features.evaluation.repository import (
     HuggingFaceWhisperTranscriber,
     TranscriberBackend,
@@ -174,6 +186,58 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Override learning rate",
+    )
+    train_parser.add_argument(
+        "--export-gguf",
+        action="store_true",
+        help="Convert merged HF model to GGUF (.gguf, Hex/transcribe.cpp) after training",
+    )
+    train_parser.add_argument(
+        "--export-ggml",
+        action="store_true",
+        help="Convert merged HF model to whisper.cpp GGML (.bin) after training",
+    )
+    train_parser.add_argument(
+        "--ggml-dtype",
+        choices=SUPPORTED_GGML_DTYPES,
+        default=DEFAULT_GGML_DTYPE,
+        help=f"Weight precision for GGUF/GGML export (default: {DEFAULT_GGML_DTYPE})",
+    )
+
+    convert_parser = subparsers.add_parser(
+        "convert",
+        help="Convert a Hugging Face Whisper model directory to GGUF (.gguf) or GGML (.bin)",
+    )
+    convert_parser.add_argument(
+        "project_dir",
+        nargs="?",
+        default=None,
+        help=(
+            "Optional existing project directory "
+            "(defaults to outputs/merged_model -> outputs/model.gguf or outputs/ggml-model.bin)"
+        ),
+    )
+    convert_parser.add_argument(
+        "--model",
+        default=None,
+        help="Path to Hugging Face Whisper model directory",
+    )
+    convert_parser.add_argument(
+        "--out",
+        default=None,
+        help="Output .gguf or .bin file path",
+    )
+    convert_parser.add_argument(
+        "--format",
+        choices=SUPPORTED_CONVERSION_FORMATS,
+        default=DEFAULT_CONVERSION_FORMAT,
+        help=f"Target container format (default: {DEFAULT_CONVERSION_FORMAT})",
+    )
+    convert_parser.add_argument(
+        "--dtype",
+        choices=SUPPORTED_GGML_DTYPES,
+        default=DEFAULT_GGML_DTYPE,
+        help=f"Weight precision for GGUF/GGML output (default: {DEFAULT_GGML_DTYPE})",
     )
 
     eval_parser = subparsers.add_parser(
@@ -412,6 +476,7 @@ def _handle_export(args: argparse.Namespace, out: TextIO) -> int:
 def _handle_train(
     args: argparse.Namespace,
     trainer_backend: TrainerBackend,
+    converter_backend: ConverterBackend,
     out: TextIO,
 ) -> int:
     project_dir = Path(args.project_dir)
@@ -432,6 +497,83 @@ def _handle_train(
         f"Training finished (steps={result.global_step}, train_loss={result.train_loss:.4f})\n"
         f"LoRA adapter: {result.lora_adapter_dir}\n"
         f"Merged model: {result.merged_model_dir}\n"
+    )
+    if getattr(args, "export_gguf", False):
+        _, default_gguf_out = resolve_conversion_paths(
+            project_dir,
+            Path(result.merged_model_dir),
+            None,
+            output_format="gguf",
+        )
+        conv_plan = build_conversion_plan(
+            result.merged_model_dir,
+            str(default_gguf_out),
+            dtype=args.ggml_dtype,
+            output_format="gguf",
+        )
+        conv_result = converter_backend.convert(
+            conv_plan,
+            progress_cb=lambda msg: out.write(f"{msg}\n"),
+        )
+        out.write(
+            f"GGUF model: {conv_result.output_path} "
+            f"({conv_result.dtype}, {conv_result.tensor_count} tensors)\n"
+        )
+    if args.export_ggml:
+        _, default_ggml_out = resolve_conversion_paths(
+            project_dir,
+            Path(result.merged_model_dir),
+            None,
+            output_format="ggml",
+        )
+        conv_plan = build_conversion_plan(
+            result.merged_model_dir,
+            str(default_ggml_out),
+            dtype=args.ggml_dtype,
+            output_format="ggml",
+        )
+        conv_result = converter_backend.convert(
+            conv_plan,
+            progress_cb=lambda msg: out.write(f"{msg}\n"),
+        )
+        out.write(
+            f"GGML model: {conv_result.output_path} "
+            f"({conv_result.dtype}, {conv_result.tensor_count} tensors)\n"
+        )
+    return 0
+
+
+def _handle_convert(
+    args: argparse.Namespace,
+    converter_backend: ConverterBackend,
+    out: TextIO,
+) -> int:
+    project_dir = Path(args.project_dir) if args.project_dir is not None else None
+    model_arg = Path(args.model) if args.model is not None else None
+    out_arg = Path(args.out) if args.out is not None else None
+
+    if project_dir is not None:
+        ScriptRepository().load_project(project_dir)
+
+    model_dir, output_path = resolve_conversion_paths(
+        project_dir,
+        model_arg,
+        out_arg,
+        output_format=args.format,
+    )
+    plan = build_conversion_plan(
+        str(model_dir),
+        str(output_path),
+        dtype=args.dtype,
+        output_format=args.format,
+    )
+    converter_backend.check_available()
+    result = converter_backend.convert(plan, progress_cb=lambda msg: out.write(f"{msg}\n"))
+    out.write(
+        f"{result.output_format.upper()} conversion finished:\n"
+        f"  Source: {result.model_dir}\n"
+        f"  Output: {result.output_path} ({result.dtype}, {result.output_size_bytes} bytes)\n"
+        f"  Tensors: {result.tensor_count} (vocab={result.vocab_size}, n_mels={result.n_mels})\n"
     )
     return 0
 
@@ -496,6 +638,7 @@ def run_cli(
     audio_device: AudioDevice | None = None,
     trainer_backend: TrainerBackend | None = None,
     transcriber_backend: TranscriberBackend | None = None,
+    converter_backend: ConverterBackend | None = None,
     inp: TextIO | None = None,
     out: TextIO | None = None,
     err: TextIO | None = None,
@@ -512,6 +655,9 @@ def run_cli(
     )
     active_transcriber = (
         transcriber_backend if transcriber_backend is not None else HuggingFaceWhisperTranscriber()
+    )
+    active_converter = (
+        converter_backend if converter_backend is not None else GgmlWhisperConverter()
     )
     launcher = gui_launcher if gui_launcher is not None else _default_gui_launcher
 
@@ -533,7 +679,9 @@ def run_cli(
         if args.command == "export":
             return _handle_export(args, stdout)
         if args.command == "train":
-            return _handle_train(args, active_trainer, stdout)
+            return _handle_train(args, active_trainer, active_converter, stdout)
+        if args.command == "convert":
+            return _handle_convert(args, active_converter, stdout)
         if args.command == "eval":
             return _handle_eval(args, active_clock, active_transcriber, stdout)
         parser.print_help(file=stdout)

@@ -10,8 +10,9 @@
 2. [ローカルで録音・個別録り直しする（GUI / CLI）](#2-ローカルで録音個別録り直しするgui--cli)
 3. [Google Colab で学習させる（`MyDrive/whisper_lora/` 連携）](#3-google-colab-で学習させるmydrivewhisper_lora-連携)
 4. [ローカル GPU（RTX 3090 等）で学習させる](#4-ローカル-gpurt-3090-等で学習させる)
-5. [文字起こし・CER（文字誤り率）評価とベースモデル比較](#5-文字起こしcer文字誤り率評価とベースモデル比較)
-6. [トラブルシューティング・終了コード一覧](#6-トラブルシューティング終了コード一覧)
+5. [GGUF (`.gguf`) / GGML (`.bin`) 形式へ変換する](#5-gguf-gguf--ggml-bin-形式へ変換する)
+6. [文字起こし・CER（文字誤り率）評価とベースモデル比較](#6-文字起こしcer文字誤り率評価とベースモデル比較)
+7. [トラブルシューティング・終了コード一覧](#7-トラブルシューティング終了コード一覧)
 
 ---
 
@@ -220,10 +221,38 @@ uv run --project . --extra train python -m seimon train ./my_project \
 学習が成功すると、プロジェクト配下に以下が保存されます：
 - `<project_dir>/outputs/lora_adapter/`: PEFT LoRA アダプタ重み
 - `<project_dir>/outputs/merged_model/`: アダプタをベースモデルにマージした Hugging Face 形式モデル（`WhisperProcessor` 含む）
+- `<project_dir>/outputs/model.gguf`: GGUF 変換有効時（GUI チェックボックス ON または `train --export-gguf`）に出力される Hex / `transcribe.cpp` 用モデル
+- `<project_dir>/outputs/ggml-model.bin`: `train --export-ggml` 指定時に出力される `whisper.cpp` 用バイナリモデル
 
 ---
 
-## 5. 文字起こし・CER（文字誤り率）評価とベースモデル比較
+## 5. GGUF (`.gguf`) / GGML (`.bin`) 形式へ変換する
+
+学習済みの Hugging Face 形式モデル（`merged_model/` や既存の `.safetensors` フォルダ）を、**Hex（`transcribe.cpp`）等で使える GGUF 形式（`.gguf`, 既定）** または `whisper.cpp` 用 GGML 形式（`.bin`）へ変換できます。`.safetensors` 形式のモデルは `--extra train` なしの軽量環境でも変換可能です。
+
+### GUI から変換する場合
+1. **「学習」** タブの **「学習後に GGUF (.gguf / Hex・transcribe.cpp 用) へ自動変換」** にチェックを入れた状態で学習を実行すると、学習完了後に自動で `outputs/model.gguf` が作成されます。
+2. 既に学習済みのモデルフォルダを変換したい場合は、プロジェクトを開いていない状態でも **「既存モデルを GGUF / GGML に変換...」** ボタンからモデルフォルダと出力先ファイル（`.gguf` または `.bin`）を選択して変換できます。
+
+### CLI から変換する場合
+
+```sh
+# 学習と同時に GGUF (.gguf) を出力する
+uv run --project . --extra train python -m seimon train ./my_project --export-gguf
+
+# プロジェクトの outputs/merged_model を outputs/model.gguf に変換
+uv run --project . python -m seimon convert ./my_project
+
+# 既存のモデルフォルダ単体を GGUF に変換
+uv run --project . python -m seimon convert --model ./path/to/merged_model --out ./model.gguf --format gguf --dtype f16
+
+# whisper.cpp 用 GGML (.bin) に変換する場合
+uv run --project . python -m seimon convert --model ./path/to/merged_model --out ./ggml-model.bin --format ggml --dtype f16
+```
+
+---
+
+## 6. 文字起こし・CER（文字誤り率）評価とベースモデル比較
 
 学習したモデルが自分の発話に対してどれだけ精度向上したかを、`validation` 分割データで定量確認できます（`--extra train` が必要です）。
 
@@ -256,7 +285,7 @@ uv run --project . --extra train python -m seimon eval ./my_project \
 
 ---
 
-## 6. トラブルシューティング・終了コード一覧
+## 7. トラブルシューティング・終了コード一覧
 
 ### 終了コード
 

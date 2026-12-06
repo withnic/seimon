@@ -139,3 +139,5 @@ class TrainingResult:
     merged_model_dir: str
     used_bf16: bool = False
     used_fp16: bool = False
+    ggml_model_path: str | None = None
+    gguf_model_path: str | None = None

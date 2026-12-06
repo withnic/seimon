@@ -377,6 +377,7 @@ class SeimonApp:
         self._train_lr_var = tk.StringVar(value=str(DEFAULT_LEARNING_RATE))
         self._train_dataset_var = tk.StringVar(value="")
         self._train_config_var = tk.StringVar(value="")
+        self._train_export_ggml_var = tk.BooleanVar(value=True)
 
         ttk.Label(ml_tab, text="ベースモデル:").grid(
             row=0, column=0, sticky="w", padx=(0, 6), pady=2
@@ -441,13 +442,27 @@ class SeimonApp:
         )
         self._btn_train.grid(row=0, column=0, padx=(0, 8))
 
+        self._btn_convert_ggml = ttk.Button(
+            ml_buttons,
+            text="既存モデルを GGUF / GGML に変換...",
+            command=self._handle_convert_ggml,
+        )
+        self._btn_convert_ggml.grid(row=0, column=1, padx=(0, 8))
+
+        self._chk_export_ggml = ttk.Checkbutton(
+            ml_tab,
+            text="学習後に GGUF (.gguf / Hex・transcribe.cpp 用) へ自動変換",
+            variable=self._train_export_ggml_var,
+        )
+        self._chk_export_ggml.grid(row=6, column=0, columnspan=3, sticky="w", pady=(0, 4))
+
         self._ml_notice_var = tk.StringVar(value="")
         ttk.Label(
             ml_tab,
             textvariable=self._ml_notice_var,
             justify=tk.LEFT,
             anchor="w",
-        ).grid(row=6, column=0, columnspan=3, sticky="ew")
+        ).grid(row=7, column=0, columnspan=3, sticky="ew")
 
         eval_tab = ttk.Frame(notebook, padding=8)
         eval_tab.columnconfigure(1, weight=1)
@@ -748,6 +763,9 @@ class SeimonApp:
         self._btn_train.configure(
             state=tk.NORMAL if (idle_with_project and self._controller.can_train) else tk.DISABLED
         )
+        self._btn_convert_ggml.configure(
+            state=tk.NORMAL if (not blocked and self._controller.can_convert) else tk.DISABLED
+        )
         self._btn_eval.configure(
             state=tk.NORMAL
             if (idle_with_project and self._controller.can_evaluate)
@@ -760,6 +778,7 @@ class SeimonApp:
             self._btn_browse_dataset,
             self._entry_config,
             self._btn_browse_config,
+            self._chk_export_ggml,
             self._entry_eval_model,
             self._btn_browse_eval_model,
             self._chk_compare_base,
@@ -1012,6 +1031,23 @@ class SeimonApp:
                 )
                 return
 
+        export_gguf = bool(self._train_export_ggml_var.get())
+
+        def _on_train_success(res: Any) -> None:
+            if not hasattr(res, "merged_model_dir"):
+                return
+            lines = [
+                "学習が完了しました:",
+                f"ステップ数: {res.global_step} / 損失: {res.train_loss:.4f}",
+                f"アダプタ: {res.lora_adapter_dir}",
+                f"マージ済みモデル: {res.merged_model_dir}",
+            ]
+            if getattr(res, "gguf_model_path", None):
+                lines.append(f"GGUF モデル: {res.gguf_model_path}")
+            if getattr(res, "ggml_model_path", None):
+                lines.append(f"GGML モデル: {res.ggml_model_path}")
+            self._show_info("ローカル LoRA 学習完了", "\n".join(lines))
+
         self._run_async(
             "ローカル LoRA 学習",
             lambda: self._controller.run_training(
@@ -1021,16 +1057,70 @@ class SeimonApp:
                 epochs=epochs,
                 learning_rate=lr,
                 preset=preset_key,
+                export_gguf=export_gguf,
+            ),
+            on_success=_on_train_success,
+        )
+
+    def _handle_convert_ggml(self) -> None:
+        initial_model_dir: str | None = None
+        if self._controller.project_dir is not None:
+            candidate = self._controller.project_dir / "outputs" / "merged_model"
+            if candidate.is_dir():
+                initial_model_dir = str(candidate)
+            else:
+                initial_model_dir = str(self._controller.project_dir)
+
+        ask_dir_kwargs: dict[str, Any] = {
+            "parent": self._root,
+            "title": "変換元の Hugging Face モデルフォルダを選択",
+        }
+        if initial_model_dir is not None:
+            ask_dir_kwargs["initialdir"] = initial_model_dir
+
+        model_dir = self._filedialog.askdirectory(**ask_dir_kwargs)
+        if not model_dir:
+            return
+
+        model_path = Path(model_dir)
+        default_dir = (
+            str(self._controller.project_dir / "outputs")
+            if self._controller.project_dir is not None
+            and (self._controller.project_dir / "outputs").is_dir()
+            else str(model_path.parent)
+        )
+        out_path = self._filedialog.asksaveasfilename(
+            parent=self._root,
+            title="出力する GGUF / GGML ファイル先を選択",
+            initialdir=default_dir,
+            initialfile="model.gguf",
+            defaultextension=".gguf",
+            filetypes=[
+                ("GGUF モデル (Hex / transcribe.cpp)", "*.gguf"),
+                ("GGML モデル (whisper.cpp)", "*.bin"),
+                ("すべてのファイル", "*.*"),
+            ],
+        )
+        if not out_path:
+            return
+
+        output_format = "ggml" if out_path.lower().endswith(".bin") else "gguf"
+        self._run_async(
+            "GGUF / GGML 変換",
+            lambda: self._controller.run_conversion(
+                model_dir=model_dir,
+                out_path=out_path,
+                output_format=output_format,
             ),
             on_success=lambda res: (
                 self._show_info(
-                    "ローカル LoRA 学習完了",
-                    f"学習が完了しました:\n"
-                    f"ステップ数: {res.global_step} / 損失: {res.train_loss:.4f}\n"
-                    f"アダプタ: {res.lora_adapter_dir}\n"
-                    f"マージ済みモデル: {res.merged_model_dir}",
+                    "モデル変換完了",
+                    f"{res.output_format.upper()} モデルの変換が完了しました:\n"
+                    f"出力先: {res.output_path}\n"
+                    f"精度: {res.dtype} / テンソル数: {res.tensor_count}\n"
+                    f"サイズ: {res.output_size_bytes / (1024 * 1024):.1f} MiB",
                 )
-                if hasattr(res, "merged_model_dir")
+                if hasattr(res, "output_path")
                 else None
             ),
         )

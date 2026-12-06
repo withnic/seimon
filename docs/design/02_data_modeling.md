@@ -31,6 +31,8 @@
     ├── checkpoints/      # Seq2SeqTrainer の学習チェックポイント一時保存先
     ├── lora_adapter/     # PEFT LoRA アダプタ重み
     ├── merged_model/     # アダプタをマージした Hugging Face 形式モデル
+    ├── model.gguf        # Hex / transcribe.cpp 用 GGUF v3 形式モデル（f16/f32）
+    ├── ggml-model.bin    # whisper.cpp 用 GGML 形式モデル（f16/f32）
     └── eval_report.json  # 評価結果レポート
 ```
 
@@ -214,8 +216,9 @@ whisper_lora/
 1. `Project` から `status == "recorded"` の発話のみを抽出し、元 WAV の実在・AudioSpec・境界内パスを再検証する。
 2. 固定シード `seed` と `eval_ratio` で決定論的に `train` / `validation` に分割する（両 split に最低 1 件保証）。
 3. 出力先ディレクトリへ `dataset/audio/<id>.wav` を原子的に書き出し、続いて `dataset/metadata.csv`・`train_config.json`・`train_colab.ipynb` を原子的に書き出す。再エクスポート時に既存 `<out_dir>/whisper_lora/` がある場合は、これらすべての書き出し完了後に `path_guard` 境界内で今回の出力対象外の古い `.wav` を `dataset/audio/` から削除して整合性を保つ（途中で失敗した場合は古い `.wav` を削除しない）。
-4. ローカル学習（`training`）は `--dataset-dir` 省略時に `<project_dir>/outputs/dataset/` を既定として自動準備・利用し、`dataset/metadata.csv` と `train_config.json` を入力に LoRA 学習を行って `outputs/lora_adapter/` と `outputs/merged_model/` を出力する。
-5. 評価（`evaluation`）は `--dataset-dir` 省略時に `<project_dir>/outputs/dataset/`（未生成時は `project.json` からの決定論的分割）の `validation` 分割に対して推論し、`outputs/eval_report.json` に CER とサンプルごとの比較結果を保存する。
+4. ローカル学習（`training`）は `--dataset-dir` 省略時に `<project_dir>/outputs/dataset/` を既定として自動準備・利用し、`dataset/metadata.csv` と `train_config.json` を入力に LoRA 学習を行って `outputs/lora_adapter/` と `outputs/merged_model/` を出力する（`--export-gguf` または GUI チェックボックス有効時は `outputs/model.gguf`、`--export-ggml` 時は `outputs/ggml-model.bin` を生成）。
+5. モデル変換（`conversion`）は既存の HF Whisper モデルディレクトリ（`.safetensors` / `pytorch_model.bin`, `config.json`, `tokenizer.json` or `vocab.json`）から GGUF v3（`.gguf`, 既定）または `whisper.cpp` 互換 GGML（`.bin`）を書き出す。
+6. 評価（`evaluation`）は `--dataset-dir` 省略時に `<project_dir>/outputs/dataset/`（未生成時は `project.json` からの決定論的分割）の `validation` 分割に対して推論し、`outputs/eval_report.json` に CER とサンプルごとの比較結果を保存する。
    * `--out` 省略時は `<project_dir>/outputs/eval_report.json` へ保存し、明示指定された相対パスは `export --out` / `--dataset-dir` と同じくカレントディレクトリ基準で解決する（解決先がプロジェクト配下に入る場合は途中のシンボリックリンク／ジャンクションを拒否する）。
    * `--model` / `--compare-base` は (1) プロジェクト基準の既存ローカルパス → (2) カレントディレクトリ基準の既存ローカルパス → (3) Hugging Face Hub モデル ID の順で解決する。ただし絶対パス・ドライブ文字や区切り文字を含むパス・`outputs/` 等のローカルパス形式が存在しない場合は、Hub へ問い合わせず `ValidationError`（終了コード `1`）とする。
 
