@@ -2,6 +2,7 @@
 
 import argparse
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
 
@@ -32,6 +33,8 @@ from seimon.features.script.service import create_project, parse_script, summari
 from seimon.shared.clock import Clock, SystemClock
 from seimon.shared.errors import SeimonError, ValidationError
 
+GuiLauncher = Callable[[Path | None], int]
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level argparse CLI parser."""
@@ -40,6 +43,17 @@ def build_parser() -> argparse.ArgumentParser:
         description="Whisper LoRA voice dataset recorder and trainer",
     )
     subparsers = parser.add_subparsers(dest="command")
+
+    gui_parser = subparsers.add_parser(
+        "gui",
+        help="Launch the tkinter desktop GUI",
+    )
+    gui_parser.add_argument(
+        "project_dir",
+        nargs="?",
+        default=None,
+        help="Optional existing project directory to open on startup",
+    )
 
     init_parser = subparsers.add_parser(
         "init",
@@ -326,6 +340,12 @@ def _handle_export(args: argparse.Namespace, out: TextIO) -> int:
     return 0
 
 
+def _default_gui_launcher(project_dir: Path | None) -> int:
+    from seimon.gui.app import launch_gui
+
+    return launch_gui(project_dir)
+
+
 def run_cli(
     argv: list[str] | None = None,
     *,
@@ -334,6 +354,7 @@ def run_cli(
     inp: TextIO | None = None,
     out: TextIO | None = None,
     err: TextIO | None = None,
+    gui_launcher: GuiLauncher | None = None,
 ) -> int:
     """Parse CLI arguments, execute the selected command, and return an exit code."""
     stdin = inp if inp is not None else sys.stdin
@@ -341,15 +362,17 @@ def run_cli(
     stderr = err if err is not None else sys.stderr
     active_clock = clock if clock is not None else SystemClock()
     active_audio = audio_device if audio_device is not None else SoundDeviceAudioDevice()
+    launcher = gui_launcher if gui_launcher is not None else _default_gui_launcher
 
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command is None:
-        parser.print_help(file=stdout)
-        return 0
-
     try:
+        if args.command is None:
+            return launcher(None)
+        if args.command == "gui":
+            target_dir = Path(args.project_dir) if args.project_dir is not None else None
+            return launcher(target_dir)
         if args.command == "init":
             return _handle_init(args, active_clock, stdout)
         if args.command == "status":

@@ -1,0 +1,314 @@
+"""Headless tests for GuiController using FakeAudioDevice and FakeClock."""
+
+import csv
+import json
+from pathlib import Path
+
+import pytest
+
+from seimon.features.recording.model import AudioBuffer, SessionAction
+from seimon.features.recording.repository import WavRepository
+from seimon.features.script.model import AudioSpec, UtteranceStatus
+from seimon.gui.controller import GuiController
+from seimon.shared.errors import AudioDeviceError, TrainingRuntimeError, ValidationError
+
+
+class FakeClock:
+    """Deterministic incrementing fake clock."""
+
+    def __init__(self) -> None:
+        self._step = 0
+
+    def now_iso(self) -> str:
+        self._step += 1
+        return f"2026-12-06T19:00:{self._step:02d}+09:00"
+
+
+class FakeAudioDevice:
+    """Fake AudioDevice returning deterministic PCM buffers without hardware."""
+
+    def __init__(
+        self,
+        takes: list[AudioBuffer],
+        *,
+        fail_on_start: bool = False,
+        fail_on_stop: bool = False,
+    ) -> None:
+        self._takes = list(takes)
+        self._take_index = 0
+        self._fail_on_start = fail_on_start
+        self._fail_on_stop = fail_on_stop
+        self._recording = False
+        self.played_buffers: list[AudioBuffer] = []
+
+    def check_device(self) -> None:
+        return None
+
+    def start_recording(self, audio_spec: AudioSpec) -> None:
+        if self._recording:
+            raise AudioDeviceError("Already recording")
+        if self._fail_on_start:
+            raise AudioDeviceError("Simulated microphone start failure")
+        self._recording = True
+
+    def stop_recording(self) -> AudioBuffer:
+        if not self._recording:
+            raise AudioDeviceError("Not recording")
+        self._recording = False
+        if self._fail_on_stop:
+            raise AudioDeviceError("Simulated microphone stop failure")
+        buf = self._takes[min(self._take_index, len(self._takes) - 1)]
+        self._take_index += 1
+        return buf
+
+    def play(self, buffer: AudioBuffer) -> None:
+        self.played_buffers.append(buffer)
+
+
+def _pcm(duration_sec: float, fill_byte: bytes = b"\x01\x00") -> AudioBuffer:
+    frames = int(round(duration_sec * 16000))
+    return AudioBuffer(pcm_bytes=fill_byte * frames, sample_rate=16000, channels=1)
+
+
+def test_gui_controller_end_to_end_record_play_retake_skip_export(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("一発話目\n二発話目\n三発話目\n", encoding="utf-8")
+    project_dir = tmp_path / "project"
+    out_dir = tmp_path / "export_out"
+
+    take_001_v1 = _pcm(1.0, b"\x01\x00")
+    take_001_v2 = _pcm(1.8, b"\x02\x00")
+    take_002 = _pcm(1.2, b"\x03\x00")
+    audio_device = FakeAudioDevice([take_001_v1, take_001_v2, take_002])
+    clock = FakeClock()
+    logs: list[str] = []
+    state_changes = 0
+
+    def _on_state() -> None:
+        nonlocal state_changes
+        state_changes += 1
+
+    controller = GuiController(
+        clock=clock,
+        audio_device=audio_device,
+        on_log=logs.append,
+        on_state_change=_on_state,
+    )
+
+    project = controller.create_project_from_script(project_dir, script_file)
+    assert project.project_name == "script"
+    assert controller.selected_utterance_id == "001"
+    assert state_changes > 0
+
+    # Record 001 (initial take)
+    assert controller.start_recording() == "001"
+    assert controller.is_recording is True
+    outcome_1 = controller.stop_recording()
+    assert controller.is_recording is False
+    assert outcome_1.action == SessionAction.CONFIRM
+    assert outcome_1.retake_count == 0
+    assert controller.selected_utterance is not None
+    assert controller.selected_utterance.status == UtteranceStatus.RECORDED
+
+    # Play back 001
+    controller.play_selected()
+    assert audio_device.played_buffers == [take_001_v1]
+
+    # Individual retake on 001 -> retake_count == 1
+    assert controller.start_recording() == "001"
+    outcome_retake = controller.stop_recording()
+    assert outcome_retake.action == SessionAction.RETAKE
+    assert outcome_retake.retake_count == 1
+    assert controller.selected_utterance.duration_sec == pytest.approx(1.8, abs=1e-5)
+
+    controller.play_selected()
+    assert audio_device.played_buffers == [take_001_v1, take_001_v2]
+
+    # Advance to next pending (002) and record it
+    nxt = controller.select_next_pending()
+    assert nxt is not None and nxt.id == "002"
+    controller.start_recording()
+    outcome_2 = controller.stop_recording()
+    assert outcome_2.utterance_id == "002"
+    assert outcome_2.retake_count == 0
+
+    # Advance to 003 and skip it
+    nxt2 = controller.select_next_pending()
+    assert nxt2 is not None and nxt2.id == "003"
+    skip_outcome = controller.skip_selected()
+    assert skip_outcome.action == SessionAction.SKIP
+    assert controller.select_next_pending() is None
+
+    # Navigate back to previous utterance (002)
+    prev = controller.select_previous()
+    assert prev is not None and prev.id == "002"
+    assert controller.select_utterance("001").id == "001"
+    assert controller.select_previous() is None
+
+    summary = controller.get_summary()
+    assert summary is not None
+    assert (summary.total, summary.recorded, summary.pending, summary.skipped) == (3, 2, 0, 1)
+
+    # Export whisper_lora bundle
+    export_result = controller.export_bundle(out_dir, eval_ratio=0.4, seed=42)
+    bundle_root = Path(export_result.bundle_root)
+    assert bundle_root == out_dir / "whisper_lora"
+    assert (bundle_root / "train_colab.ipynb").is_file()
+    assert (bundle_root / "train_config.json").is_file()
+    assert (bundle_root / "dataset" / "audio" / "001.wav").is_file()
+    assert (bundle_root / "dataset" / "audio" / "002.wav").is_file()
+    assert not (bundle_root / "dataset" / "audio" / "003.wav").exists()
+
+    with (bundle_root / "dataset" / "metadata.csv").open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [r["file_name"] for r in rows] == ["audio/001.wav", "audio/002.wav"]
+
+    # Reopen persisted project in a fresh controller
+    reopened = GuiController(clock=clock, audio_device=audio_device).open_project(project_dir)
+    assert [u.status for u in reopened.utterances] == [
+        UtteranceStatus.RECORDED,
+        UtteranceStatus.RECORDED,
+        UtteranceStatus.SKIPPED,
+    ]
+    assert reopened.utterances[0].retake_count == 1
+    assert any("Exported whisper_lora" in line for line in logs)
+
+
+def test_gui_controller_guards_double_recording_and_unrecorded_play(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("テスト発話\n二番目\n", encoding="utf-8")
+    project_dir = tmp_path / "project"
+
+    audio_device = FakeAudioDevice([_pcm(1.0)])
+    controller = GuiController(clock=FakeClock(), audio_device=audio_device)
+    controller.create_project_from_script(project_dir, script_file)
+
+    # Cannot play unrecorded utterance
+    with pytest.raises(ValidationError, match="no recording"):
+        controller.play_selected()
+    assert controller.is_playing is False
+
+    # Cannot stop recording when idle
+    with pytest.raises(ValidationError, match="not in progress"):
+        controller.stop_recording()
+
+    # Start recording -> double start rejected
+    controller.start_recording()
+    with pytest.raises(ValidationError, match="already in progress"):
+        controller.start_recording()
+    assert controller.is_recording is True
+
+    # Other actions blocked while recording
+    with pytest.raises(ValidationError, match="while recording is in progress"):
+        controller.skip_selected()
+    with pytest.raises(ValidationError, match="while recording is in progress"):
+        controller.select_utterance("002")
+
+    # Normal stop still succeeds
+    outcome = controller.stop_recording()
+    assert outcome.utterance_id == "001"
+    assert controller.is_recording is False
+
+
+def test_gui_controller_rejects_missing_project_and_recovers_from_errors(tmp_path: Path) -> None:
+    controller = GuiController(clock=FakeClock(), audio_device=FakeAudioDevice([_pcm(1.0)]))
+    with pytest.raises(ValidationError):
+        controller.open_project(tmp_path / "does_not_exist")
+
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("正常な発話\n", encoding="utf-8")
+    project_dir = tmp_path / "proj"
+
+    # Device start failure leaves controller clean
+    failing_start_dev = FakeAudioDevice([_pcm(1.0)], fail_on_start=True)
+    ctrl_fail_start = GuiController(clock=FakeClock(), audio_device=failing_start_dev)
+    ctrl_fail_start.create_project_from_script(project_dir, script_file)
+    with pytest.raises(AudioDeviceError):
+        ctrl_fail_start.start_recording()
+    assert ctrl_fail_start.is_recording is False
+
+    # Retake failing audio validation (too short) preserves old WAV & metadata
+    good_buf = _pcm(1.1, b"\x04\x00")
+    bad_short_buf = _pcm(0.05, b"\x09\x00")
+    ctrl_retake = GuiController(
+        clock=FakeClock(),
+        audio_device=FakeAudioDevice([good_buf, bad_short_buf]),
+    )
+    ctrl_retake.open_project(project_dir)
+    ctrl_retake.start_recording()
+    ctrl_retake.stop_recording()
+
+    ctrl_retake.start_recording()
+    with pytest.raises(ValidationError):
+        ctrl_retake.stop_recording()
+    assert ctrl_retake.is_recording is False
+    assert ctrl_retake.is_busy is False
+
+    wav_repo = WavRepository()
+    preserved_buf, _ = wav_repo.read_wav(project_dir, "audio/001.wav")
+    assert preserved_buf == good_buf
+    assert ctrl_retake.selected_utterance is not None
+    assert ctrl_retake.selected_utterance.retake_count == 0
+
+    # Discard removes WAV and resets status to pending
+    discard_outcome = ctrl_retake.discard_selected()
+    assert discard_outcome.action == SessionAction.DISCARD
+    assert not (project_dir / "audio" / "001.wav").exists()
+    persisted = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
+    assert persisted["utterances"][0]["status"] == "pending"
+    assert persisted["utterances"][0]["audio_relpath"] is None
+
+
+def test_gui_controller_cancel_and_ml_extension_hooks(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("拡張フック確認\n", encoding="utf-8")
+    project_dir = tmp_path / "proj"
+
+    # Default controller without Phase 5/6 runners
+    default_ctrl = GuiController(clock=FakeClock(), audio_device=FakeAudioDevice([_pcm(1.0)]))
+    default_ctrl.create_project_from_script(project_dir, script_file)
+    assert default_ctrl.can_train is False
+    assert default_ctrl.can_evaluate is False
+
+    with pytest.raises(TrainingRuntimeError):
+        default_ctrl.run_training()
+    with pytest.raises(TrainingRuntimeError):
+        default_ctrl.run_evaluation()
+
+    # Cancel active recording leaves state clean
+    default_ctrl.start_recording()
+    assert default_ctrl.is_recording is True
+    default_ctrl.cancel_recording_if_active()
+    assert default_ctrl.is_recording is False
+
+    # Injected Phase 5/6 runners forward progress to logs and callback
+    logs: list[str] = []
+    forwarded: list[str] = []
+
+    def fake_train(*, project_dir: Path, project: object, on_progress: object, **kwargs: object):
+        assert callable(on_progress)
+        on_progress("epoch 1/1")
+        return {"status": "trained", "epochs": kwargs.get("epochs", 1)}
+
+    def fake_eval(*, project_dir: Path, project: object, on_progress: object, **kwargs: object):
+        assert callable(on_progress)
+        on_progress("cer=0.05")
+        return {"corpus_cer": 0.05}
+
+    hook_ctrl = GuiController(
+        clock=FakeClock(),
+        audio_device=FakeAudioDevice([_pcm(1.0)]),
+        train_runner=fake_train,
+        eval_runner=fake_eval,
+        on_log=logs.append,
+    )
+    hook_ctrl.open_project(project_dir)
+    assert hook_ctrl.can_train is True
+    assert hook_ctrl.can_evaluate is True
+
+    train_res = hook_ctrl.run_training(on_progress=forwarded.append, epochs=3)
+    eval_res = hook_ctrl.run_evaluation(on_progress=forwarded.append)
+    assert train_res == {"status": "trained", "epochs": 3}
+    assert eval_res == {"corpus_cer": 0.05}
+    assert forwarded == ["epoch 1/1", "cer=0.05"]
+    assert logs[-2:] == ["epoch 1/1", "cer=0.05"]

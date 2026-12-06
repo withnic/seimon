@@ -1,0 +1,591 @@
+"""tkinter desktop GUI Presentation layer for seimon (no WebView, no business logic)."""
+
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from seimon.features.script.model import Utterance, UtteranceStatus
+from seimon.gui.controller import GuiController
+from seimon.shared.errors import SeimonError
+
+_STATUS_LABELS: dict[UtteranceStatus, str] = {
+    UtteranceStatus.PENDING: "未録音",
+    UtteranceStatus.RECORDED: "録音済",
+    UtteranceStatus.SKIPPED: "スキップ",
+}
+
+
+def _excerpt_text(text: str, max_chars: int = 36) -> str:
+    if len(text) <= max_chars:
+        return text
+    return f"{text[: max_chars - 1]}…"
+
+
+class SeimonApp:
+    """Main tkinter desktop window delegating all state and I/O to GuiController."""
+
+    def __init__(
+        self,
+        root: Any,
+        *,
+        controller: GuiController | None = None,
+        initial_project_dir: Path | None = None,
+    ) -> None:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk
+
+        self._tk = tk
+        self._ttk = ttk
+        self._filedialog = filedialog
+        self._messagebox = messagebox
+        self._root = root
+        self._destroyed = False
+        self._updating_tree = False
+
+        self._controller = (
+            controller
+            if controller is not None
+            else GuiController(
+                on_log=self._on_controller_log,
+                on_state_change=self._on_controller_state_change,
+            )
+        )
+        if controller is not None:
+            self._controller._on_log = self._on_controller_log
+            self._controller._on_state_change = self._on_controller_state_change
+
+        self._root.title("seimon — Whisper LoRA 音声収録スタジオ")
+        self._root.geometry("1040x700")
+        self._root.minsize(820, 560)
+        self._root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self._build_ui()
+        self._refresh_ui()
+
+        if initial_project_dir is not None:
+            self._run_async(
+                "プロジェクト読み込み",
+                lambda: self._controller.open_project(initial_project_dir),
+            )
+
+    def _schedule_ui(self, callback: Callable[[], None]) -> None:
+        if self._destroyed:
+            return
+        try:
+            self._root.after(0, callback)
+        except self._tk.TclError:
+            pass
+
+    def _on_controller_log(self, message: str) -> None:
+        self._schedule_ui(lambda: self._append_log(message))
+
+    def _on_controller_state_change(self) -> None:
+        self._schedule_ui(self._refresh_ui)
+
+    def _build_ui(self) -> None:
+        tk = self._tk
+        ttk = self._ttk
+
+        self._root.columnconfigure(0, weight=1)
+        self._root.rowconfigure(1, weight=1)
+
+        toolbar = ttk.Frame(self._root, padding=(10, 8))
+        toolbar.grid(row=0, column=0, sticky="ew")
+        toolbar.columnconfigure(3, weight=1)
+
+        self._btn_new = ttk.Button(
+            toolbar,
+            text="台本から新規作成",
+            command=self._handle_new_project,
+        )
+        self._btn_new.grid(row=0, column=0, padx=(0, 6))
+
+        self._btn_open = ttk.Button(
+            toolbar,
+            text="既存プロジェクトを開く",
+            command=self._handle_open_project,
+        )
+        self._btn_open.grid(row=0, column=1, padx=(0, 6))
+
+        self._btn_export = ttk.Button(
+            toolbar,
+            text="whisper_lora/ エクスポート",
+            command=self._handle_export_bundle,
+        )
+        self._btn_export.grid(row=0, column=2, padx=(0, 12))
+
+        self._project_var = tk.StringVar(value="プロジェクト未読み込み")
+        ttk.Label(toolbar, textvariable=self._project_var, anchor="w").grid(
+            row=0, column=3, sticky="ew"
+        )
+
+        paned = ttk.PanedWindow(self._root, orient=tk.HORIZONTAL)
+        paned.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+
+        left_frame = ttk.Frame(paned, padding=6)
+        left_frame.columnconfigure(0, weight=1)
+        left_frame.rowconfigure(2, weight=1)
+        paned.add(left_frame, weight=2)
+
+        self._summary_var = tk.StringVar(value="総数: 0 / 録音済: 0 / 未録音: 0 / スキップ: 0")
+        ttk.Label(left_frame, textvariable=self._summary_var, anchor="w").grid(
+            row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4)
+        )
+
+        self._progress = ttk.Progressbar(left_frame, mode="determinate", maximum=1, value=0)
+        self._progress.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+        columns = ("id", "status", "duration", "retakes", "text")
+        self._tree = ttk.Treeview(
+            left_frame,
+            columns=columns,
+            show="headings",
+            selectmode="browse",
+        )
+        self._tree.heading("id", text="ID")
+        self._tree.heading("status", text="状態")
+        self._tree.heading("duration", text="秒数")
+        self._tree.heading("retakes", text="リテイク")
+        self._tree.heading("text", text="セリフ抜粋")
+        self._tree.column("id", width=55, anchor="center", stretch=False)
+        self._tree.column("status", width=75, anchor="center", stretch=False)
+        self._tree.column("duration", width=65, anchor="e", stretch=False)
+        self._tree.column("retakes", width=65, anchor="e", stretch=False)
+        self._tree.column("text", width=210, anchor="w", stretch=True)
+        self._tree.grid(row=2, column=0, sticky="nsew")
+
+        tree_scroll = ttk.Scrollbar(left_frame, orient=tk.VERTICAL, command=self._tree.yview)
+        tree_scroll.grid(row=2, column=1, sticky="ns")
+        self._tree.configure(yscrollcommand=tree_scroll.set)
+        self._tree.bind("<<TreeviewSelect>>", self._handle_tree_select)
+
+        right_frame = ttk.Frame(paned, padding=6)
+        right_frame.columnconfigure(0, weight=1)
+        right_frame.rowconfigure(1, weight=2)
+        right_frame.rowconfigure(3, weight=2)
+        paned.add(right_frame, weight=3)
+
+        self._utterance_meta_var = tk.StringVar(value="発話が選択されていません")
+        ttk.Label(
+            right_frame,
+            textvariable=self._utterance_meta_var,
+            font=("TkDefaultFont", 11, "bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", pady=(0, 6))
+
+        text_frame = ttk.LabelFrame(right_frame, text="読み上げセリフ", padding=8)
+        text_frame.grid(row=1, column=0, sticky="nsew", pady=(0, 8))
+        text_frame.columnconfigure(0, weight=1)
+        text_frame.rowconfigure(0, weight=1)
+
+        self._utterance_text = tk.Text(
+            text_frame,
+            wrap=tk.WORD,
+            height=6,
+            font=("TkDefaultFont", 16),
+            state=tk.DISABLED,
+            padx=8,
+            pady=8,
+        )
+        self._utterance_text.grid(row=0, column=0, sticky="nsew")
+
+        controls = ttk.Frame(right_frame, padding=(0, 4))
+        controls.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+
+        self._btn_record = ttk.Button(
+            controls,
+            text="録音開始",
+            command=self._handle_toggle_record,
+        )
+        self._btn_record.grid(row=0, column=0, padx=(0, 6), pady=2)
+
+        self._btn_play = ttk.Button(
+            controls,
+            text="再生",
+            command=self._handle_play,
+        )
+        self._btn_play.grid(row=0, column=1, padx=(0, 6), pady=2)
+
+        self._btn_skip = ttk.Button(
+            controls,
+            text="スキップ",
+            command=self._handle_skip,
+        )
+        self._btn_skip.grid(row=0, column=2, padx=(0, 6), pady=2)
+
+        self._btn_prev = ttk.Button(
+            controls,
+            text="前のセリフ",
+            command=self._handle_prev,
+        )
+        self._btn_prev.grid(row=0, column=3, padx=(0, 6), pady=2)
+
+        self._btn_next_pending = ttk.Button(
+            controls,
+            text="次の未録音",
+            command=self._handle_next_pending,
+        )
+        self._btn_next_pending.grid(row=0, column=4, pady=2)
+
+        notebook = ttk.Notebook(right_frame)
+        notebook.grid(row=3, column=0, sticky="nsew")
+
+        log_tab = ttk.Frame(notebook, padding=6)
+        log_tab.columnconfigure(0, weight=1)
+        log_tab.rowconfigure(0, weight=1)
+        notebook.add(log_tab, text="実行ログ")
+
+        self._log_text = tk.Text(
+            log_tab,
+            wrap=tk.WORD,
+            height=8,
+            state=tk.DISABLED,
+        )
+        self._log_text.grid(row=0, column=0, sticky="nsew")
+        log_scroll = ttk.Scrollbar(log_tab, orient=tk.VERTICAL, command=self._log_text.yview)
+        log_scroll.grid(row=0, column=1, sticky="ns")
+        self._log_text.configure(yscrollcommand=log_scroll.set)
+
+        ml_tab = ttk.Frame(notebook, padding=10)
+        ml_tab.columnconfigure(0, weight=1)
+        notebook.add(ml_tab, text="学習 / 評価")
+
+        ml_buttons = ttk.Frame(ml_tab)
+        ml_buttons.grid(row=0, column=0, sticky="w", pady=(0, 8))
+
+        self._btn_train = ttk.Button(
+            ml_buttons,
+            text="ローカル LoRA 学習",
+            command=self._handle_train,
+        )
+        self._btn_train.grid(row=0, column=0, padx=(0, 8))
+
+        self._btn_eval = ttk.Button(
+            ml_buttons,
+            text="CER 評価",
+            command=self._handle_eval,
+        )
+        self._btn_eval.grid(row=0, column=1)
+
+        self._ml_notice_var = tk.StringVar(
+            value=(
+                "ローカル学習（Phase 5）・CER 評価（Phase 6）は今後のフェーズで有効化されます。\n"
+                "現在は「whisper_lora/ エクスポート」から Google Colab 学習を利用できます。"
+            )
+        )
+        ttk.Label(
+            ml_tab,
+            textvariable=self._ml_notice_var,
+            justify=tk.LEFT,
+            anchor="w",
+        ).grid(row=1, column=0, sticky="ew")
+
+    def _append_log(self, message: str) -> None:
+        if self._destroyed:
+            return
+        tk = self._tk
+        self._log_text.configure(state=tk.NORMAL)
+        self._log_text.insert(tk.END, f"{message}\n")
+        self._log_text.see(tk.END)
+        self._log_text.configure(state=tk.DISABLED)
+
+    def _set_utterance_text(self, text: str) -> None:
+        tk = self._tk
+        self._utterance_text.configure(state=tk.NORMAL)
+        self._utterance_text.delete("1.0", tk.END)
+        self._utterance_text.insert("1.0", text)
+        self._utterance_text.configure(state=tk.DISABLED)
+
+    def _refresh_ui(self) -> None:
+        if self._destroyed:
+            return
+
+        project = self._controller.project
+        project_dir = self._controller.project_dir
+        summary = self._controller.get_summary()
+        selected = self._controller.selected_utterance
+        is_recording = self._controller.is_recording
+        is_busy = self._controller.is_busy
+
+        if project is None or project_dir is None or summary is None:
+            self._project_var.set("プロジェクト未読み込み")
+            self._summary_var.set("総数: 0 / 録音済: 0 / 未録音: 0 / スキップ: 0")
+            self._progress.configure(maximum=1, value=0)
+            self._utterance_meta_var.set("発話が選択されていません")
+            self._set_utterance_text("")
+        else:
+            self._project_var.set(f"{project.project_name} ({project.language}) — {project_dir}")
+            self._summary_var.set(
+                f"総数: {summary.total} / 録音済: {summary.recorded} / "
+                f"未録音: {summary.pending} / スキップ: {summary.skipped} / "
+                f"合計: {summary.total_duration_sec:.1f}s"
+            )
+            self._progress.configure(
+                maximum=max(summary.total, 1),
+                value=summary.recorded + summary.skipped,
+            )
+
+            if selected is None:
+                self._utterance_meta_var.set("発話が選択されていません")
+                self._set_utterance_text("")
+            else:
+                dur_str = (
+                    f"{selected.duration_sec:.2f}s" if selected.duration_sec is not None else "-"
+                )
+                status_label = _STATUS_LABELS.get(selected.status, selected.status.value)
+                rec_badge = "  [録音中]" if is_recording else ""
+                self._utterance_meta_var.set(
+                    f"ID: {selected.id} | 状態: {status_label} | "
+                    f"長さ: {dur_str} | リテイク: {selected.retake_count}{rec_badge}"
+                )
+                self._set_utterance_text(selected.text)
+
+        self._refresh_tree(project.utterances if project is not None else [], selected)
+        self._refresh_buttons(project is not None, selected, is_recording, is_busy)
+
+    def _refresh_tree(
+        self,
+        utterances: list[Utterance],
+        selected: Utterance | None,
+    ) -> None:
+        self._updating_tree = True
+        try:
+            existing = set(self._tree.get_children())
+            desired_ids = {u.id for u in utterances}
+            for item_id in existing - desired_ids:
+                self._tree.delete(item_id)
+
+            for index, u in enumerate(utterances):
+                dur_str = f"{u.duration_sec:.2f}s" if u.duration_sec is not None else "-"
+                values = (
+                    u.id,
+                    _STATUS_LABELS.get(u.status, u.status.value),
+                    dur_str,
+                    str(u.retake_count),
+                    _excerpt_text(u.text),
+                )
+                if u.id in existing:
+                    self._tree.item(u.id, values=values)
+                    self._tree.move(u.id, "", index)
+                else:
+                    self._tree.insert("", index, iid=u.id, values=values)
+
+            if selected is not None and self._tree.exists(selected.id):
+                self._tree.selection_set(selected.id)
+                self._tree.see(selected.id)
+            else:
+                self._tree.selection_remove(*self._tree.selection())
+        finally:
+            self._updating_tree = False
+
+    def _refresh_buttons(
+        self,
+        has_project: bool,
+        selected: Utterance | None,
+        is_recording: bool,
+        is_busy: bool,
+    ) -> None:
+        tk = self._tk
+        idle_with_project = has_project and not is_recording and not is_busy
+        idle_with_selected = idle_with_project and selected is not None
+
+        self._btn_new.configure(state=tk.DISABLED if (is_recording or is_busy) else tk.NORMAL)
+        self._btn_open.configure(state=tk.DISABLED if (is_recording or is_busy) else tk.NORMAL)
+        self._btn_export.configure(state=tk.NORMAL if idle_with_project else tk.DISABLED)
+
+        if is_recording:
+            self._btn_record.configure(
+                text="録音停止",
+                state=tk.DISABLED if is_busy else tk.NORMAL,
+            )
+        else:
+            rec_label = (
+                "録り直し開始"
+                if selected is not None and selected.status == UtteranceStatus.RECORDED
+                else "録音開始"
+            )
+            self._btn_record.configure(
+                text=rec_label,
+                state=tk.NORMAL if idle_with_selected else tk.DISABLED,
+            )
+
+        can_play = (
+            idle_with_selected and selected is not None and selected.audio_relpath is not None
+        )
+        self._btn_play.configure(state=tk.NORMAL if can_play else tk.DISABLED)
+        self._btn_skip.configure(state=tk.NORMAL if idle_with_selected else tk.DISABLED)
+        self._btn_prev.configure(state=tk.NORMAL if idle_with_project else tk.DISABLED)
+        self._btn_next_pending.configure(state=tk.NORMAL if idle_with_project else tk.DISABLED)
+
+        self._btn_train.configure(
+            state=tk.NORMAL if (idle_with_project and self._controller.can_train) else tk.DISABLED
+        )
+        self._btn_eval.configure(
+            state=tk.NORMAL
+            if (idle_with_project and self._controller.can_evaluate)
+            else tk.DISABLED
+        )
+        if self._controller.can_train or self._controller.can_evaluate:
+            self._ml_notice_var.set("ローカル学習・CER 評価を実行できます。")
+
+    def _run_async(
+        self,
+        action_label: str,
+        fn: Callable[[], Any],
+        *,
+        on_success: Callable[[Any], None] | None = None,
+    ) -> None:
+        def _worker() -> None:
+            try:
+                result = fn()
+            except SeimonError as exc:
+                msg = str(exc)
+                self._schedule_ui(lambda: self._show_error(action_label, msg))
+                return
+            except Exception as exc:
+                msg = f"{type(exc).__name__}: {exc}"
+                self._schedule_ui(lambda: self._show_error(action_label, msg))
+                return
+
+            if on_success is not None:
+                self._schedule_ui(lambda: on_success(result))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _show_error(self, title: str, message: str) -> None:
+        if self._destroyed:
+            return
+        self._append_log(f"[ERROR] {title}: {message}")
+        self._refresh_ui()
+        self._messagebox.showerror(title, message, parent=self._root)
+
+    def _show_info(self, title: str, message: str) -> None:
+        if self._destroyed:
+            return
+        self._refresh_ui()
+        self._messagebox.showinfo(title, message, parent=self._root)
+
+    def _handle_tree_select(self, _event: Any) -> None:
+        if self._updating_tree:
+            return
+        selection = self._tree.selection()
+        if not selection:
+            return
+        utterance_id = selection[0]
+        if utterance_id == self._controller.selected_utterance_id:
+            return
+        try:
+            self._controller.select_utterance(utterance_id)
+        except SeimonError as exc:
+            self._show_error("発話選択", str(exc))
+
+    def _handle_new_project(self) -> None:
+        script_file = self._filedialog.askopenfilename(
+            parent=self._root,
+            title="台本ファイルを選択",
+            filetypes=[
+                ("台本ファイル", "*.txt *.csv *.jsonl"),
+                ("すべてのファイル", "*.*"),
+            ],
+        )
+        if not script_file:
+            return
+        project_dir = self._filedialog.askdirectory(
+            parent=self._root,
+            title="プロジェクト保存先ディレクトリを選択",
+        )
+        if not project_dir:
+            return
+        self._run_async(
+            "台本から新規作成",
+            lambda: self._controller.create_project_from_script(project_dir, script_file),
+        )
+
+    def _handle_open_project(self) -> None:
+        project_dir = self._filedialog.askdirectory(
+            parent=self._root,
+            title="既存プロジェクトディレクトリを選択",
+        )
+        if not project_dir:
+            return
+        self._run_async(
+            "既存プロジェクトを開く",
+            lambda: self._controller.open_project(project_dir),
+        )
+
+    def _handle_export_bundle(self) -> None:
+        out_dir = self._filedialog.askdirectory(
+            parent=self._root,
+            title="whisper_lora/ 出力先の親ディレクトリを選択",
+        )
+        if not out_dir:
+            return
+        self._run_async(
+            "whisper_lora/ エクスポート",
+            lambda: self._controller.export_bundle(out_dir),
+            on_success=lambda res: self._show_info(
+                "エクスポート完了",
+                f"エクスポートが完了しました:\n{res.bundle_root}\n"
+                f"件数: {res.total_count} "
+                f"(train={res.train_count}, validation={res.validation_count})",
+            ),
+        )
+
+    def _handle_toggle_record(self) -> None:
+        if self._controller.is_recording:
+            self._run_async("録音停止", self._controller.stop_recording)
+        else:
+            self._run_async("録音開始", self._controller.start_recording)
+
+    def _handle_play(self) -> None:
+        self._run_async("再生", self._controller.play_selected)
+
+    def _handle_skip(self) -> None:
+        self._run_async("スキップ", self._controller.skip_selected)
+
+    def _handle_prev(self) -> None:
+        try:
+            self._controller.select_previous()
+        except SeimonError as exc:
+            self._show_error("前のセリフ", str(exc))
+
+    def _handle_next_pending(self) -> None:
+        try:
+            nxt = self._controller.select_next_pending()
+            if nxt is None:
+                self._show_info("次の未録音", "未録音（pending）の発話はありません。")
+        except SeimonError as exc:
+            self._show_error("次の未録音", str(exc))
+
+    def _handle_train(self) -> None:
+        self._run_async("ローカル LoRA 学習", self._controller.run_training)
+
+    def _handle_eval(self) -> None:
+        self._run_async("CER 評価", self._controller.run_evaluation)
+
+    def _on_close(self) -> None:
+        self._destroyed = True
+        self._controller.cancel_recording_if_active()
+        self._root.destroy()
+
+
+def launch_gui(
+    project_dir: Path | None = None,
+    *,
+    controller: GuiController | None = None,
+) -> int:
+    """Create the tkinter root window, launch SeimonApp, and enter mainloop."""
+    try:
+        import tkinter as tk
+    except ImportError as exc:
+        raise SeimonError(f"tkinter is not available in this Python environment: {exc}") from exc
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        raise SeimonError(f"Failed to initialize GUI display: {exc}") from exc
+
+    SeimonApp(root, controller=controller, initial_project_dir=project_dir)
+    root.mainloop()
+    return 0

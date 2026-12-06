@@ -1,0 +1,581 @@
+"""Headless-testable GUI controller mediating Presentation and Core/Infra layers."""
+
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from seimon.features.export.model import (
+    DEFAULT_BASE_MODEL,
+    DEFAULT_DRIVE_ROOT,
+    DEFAULT_EVAL_RATIO,
+    DEFAULT_SEED,
+    ExportOptions,
+    ExportResult,
+)
+from seimon.features.export.repository import ExportRepository
+from seimon.features.export.service import build_export_plan
+from seimon.features.recording.model import RecordingOutcome
+from seimon.features.recording.repository import (
+    AudioDevice,
+    SoundDeviceAudioDevice,
+    WavRepository,
+)
+from seimon.features.recording.service import (
+    commit_recording,
+    discard_recording,
+    expected_audio_relpath,
+    find_utterance,
+    mark_skipped,
+    validate_audio_buffer,
+)
+from seimon.features.script.model import (
+    Project,
+    ProjectStatusSummary,
+    Utterance,
+    UtteranceStatus,
+)
+from seimon.features.script.repository import ScriptRepository
+from seimon.features.script.service import (
+    create_project,
+    parse_script,
+    summarize_project,
+)
+from seimon.shared.clock import Clock, SystemClock
+from seimon.shared.errors import SeimonError, TrainingRuntimeError, ValidationError
+
+
+def _pick_initial_utterance_id(project: Project) -> str | None:
+    """Return the first pending utterance ID, or the first utterance ID if none are pending."""
+    for utterance in project.utterances:
+        if utterance.status == UtteranceStatus.PENDING:
+            return utterance.id
+    if project.utterances:
+        return project.utterances[0].id
+    return None
+
+
+class GuiController:
+    """State coordinator and facade for the seimon desktop GUI without tkinter dependencies."""
+
+    def __init__(
+        self,
+        *,
+        clock: Clock | None = None,
+        audio_device: AudioDevice | None = None,
+        script_repo: ScriptRepository | None = None,
+        wav_repo: WavRepository | None = None,
+        export_repo: ExportRepository | None = None,
+        train_runner: Callable[..., Any] | None = None,
+        eval_runner: Callable[..., Any] | None = None,
+        on_log: Callable[[str], None] | None = None,
+        on_state_change: Callable[[], None] | None = None,
+    ) -> None:
+        self._clock: Clock = clock if clock is not None else SystemClock()
+        self._audio_device: AudioDevice = (
+            audio_device if audio_device is not None else SoundDeviceAudioDevice()
+        )
+        self._script_repo: ScriptRepository = (
+            script_repo if script_repo is not None else ScriptRepository()
+        )
+        self._wav_repo: WavRepository = wav_repo if wav_repo is not None else WavRepository()
+        self._export_repo: ExportRepository = (
+            export_repo if export_repo is not None else ExportRepository()
+        )
+        self._train_runner = train_runner
+        self._eval_runner = eval_runner
+        self._on_log = on_log
+        self._on_state_change = on_state_change
+
+        self._lock = threading.RLock()
+        self._project: Project | None = None
+        self._project_dir: Path | None = None
+        self._selected_utterance_id: str | None = None
+        self._is_recording = False
+        self._is_playing = False
+        self._is_busy = False
+        self._recording_utterance_id: str | None = None
+
+    @property
+    def project(self) -> Project | None:
+        """Currently loaded project, if any."""
+        with self._lock:
+            return self._project
+
+    @property
+    def project_dir(self) -> Path | None:
+        """Directory of the currently loaded project, if any."""
+        with self._lock:
+            return self._project_dir
+
+    @property
+    def selected_utterance_id(self) -> str | None:
+        """ID of the currently selected utterance, if any."""
+        with self._lock:
+            return self._selected_utterance_id
+
+    @property
+    def selected_utterance(self) -> Utterance | None:
+        """Currently selected Utterance object, if any."""
+        with self._lock:
+            if self._project is None or self._selected_utterance_id is None:
+                return None
+            for utterance in self._project.utterances:
+                if utterance.id == self._selected_utterance_id:
+                    return utterance
+            return None
+
+    @property
+    def is_recording(self) -> bool:
+        """Whether an audio recording is currently active."""
+        with self._lock:
+            return self._is_recording
+
+    @property
+    def is_playing(self) -> bool:
+        """Whether audio playback is currently active."""
+        with self._lock:
+            return self._is_playing
+
+    @property
+    def is_busy(self) -> bool:
+        """Whether a non-recording background operation (playback/export/train/eval) is active."""
+        with self._lock:
+            return self._is_busy or self._is_playing
+
+    @property
+    def can_train(self) -> bool:
+        """Whether a local LoRA training runner is registered (Phase 5 hook)."""
+        return self._train_runner is not None
+
+    @property
+    def can_evaluate(self) -> bool:
+        """Whether a CER evaluation runner is registered (Phase 6 hook)."""
+        return self._eval_runner is not None
+
+    def _emit_log(self, message: str) -> None:
+        if self._on_log is not None:
+            self._on_log(message)
+
+    def _notify_state_change(self) -> None:
+        if self._on_state_change is not None:
+            self._on_state_change()
+
+    def _guard_idle(self) -> None:
+        if self._is_recording:
+            raise ValidationError("Cannot perform this action while recording is in progress")
+        if self._is_playing:
+            raise ValidationError("Cannot perform this action while playback is in progress")
+        if self._is_busy:
+            raise ValidationError("Another operation is already in progress")
+
+    def _require_project_idle(self) -> tuple[Project, Path]:
+        self._guard_idle()
+        if self._project is None or self._project_dir is None:
+            raise ValidationError("No project is currently loaded")
+        return self._project, self._project_dir
+
+    def _require_selected_idle(self) -> tuple[Project, Path, Utterance]:
+        project, project_dir = self._require_project_idle()
+        if self._selected_utterance_id is None:
+            raise ValidationError("No utterance is currently selected")
+        utterance = find_utterance(project, self._selected_utterance_id)
+        return project, project_dir, utterance
+
+    def get_summary(self) -> ProjectStatusSummary | None:
+        """Return progress summary for the active project, or None if no project is loaded."""
+        with self._lock:
+            if self._project is None:
+                return None
+            return summarize_project(self._project)
+
+    def create_project_from_script(
+        self,
+        project_dir: str | Path,
+        script_path: str | Path,
+        project_name: str | None = None,
+        language: str = "ja",
+    ) -> Project:
+        """Create a new project from a script file and open it as active."""
+        with self._lock:
+            self._guard_idle()
+            self._is_busy = True
+        self._notify_state_change()
+
+        try:
+            project_dir_path = Path(project_dir)
+            script_file_path = Path(script_path)
+            content, ext = self._script_repo.read_script_file(script_file_path)
+            texts = parse_script(content, ext)
+            resolved_name = (
+                project_name
+                if project_name is not None
+                else self._script_repo.derive_project_name(script_file_path)
+            )
+            project = create_project(
+                texts=texts,
+                project_name=resolved_name,
+                language=language,
+                clock=self._clock,
+            )
+            self._script_repo.save_new_project(project_dir_path, project)
+
+            with self._lock:
+                self._project = project
+                self._project_dir = project_dir_path
+                self._selected_utterance_id = _pick_initial_utterance_id(project)
+
+            self._emit_log(
+                f"Created project '{project.project_name}' "
+                f"({len(project.utterances)} utterances) at {project_dir_path}"
+            )
+            return project
+        finally:
+            with self._lock:
+                self._is_busy = False
+            self._notify_state_change()
+
+    def open_project(self, project_dir: str | Path) -> Project:
+        """Load an existing project directory and select the first pending utterance."""
+        with self._lock:
+            self._guard_idle()
+            self._is_busy = True
+        self._notify_state_change()
+
+        try:
+            project_dir_path = Path(project_dir)
+            project = self._script_repo.load_project(project_dir_path)
+            with self._lock:
+                self._project = project
+                self._project_dir = project_dir_path
+                self._selected_utterance_id = _pick_initial_utterance_id(project)
+
+            self._emit_log(
+                f"Opened project '{project.project_name}' ({len(project.utterances)} utterances)"
+            )
+            return project
+        finally:
+            with self._lock:
+                self._is_busy = False
+            self._notify_state_change()
+
+    def select_utterance(self, utterance_id: str) -> Utterance:
+        """Select a specific utterance by ID."""
+        with self._lock:
+            project, _ = self._require_project_idle()
+            utterance = find_utterance(project, utterance_id)
+            self._selected_utterance_id = utterance.id
+        self._notify_state_change()
+        return utterance
+
+    def select_previous(self) -> Utterance | None:
+        """Select the previous utterance in sequence, returning None if already at start."""
+        with self._lock:
+            project, _ = self._require_project_idle()
+            if not project.utterances:
+                return None
+            if self._selected_utterance_id is None:
+                self._selected_utterance_id = project.utterances[0].id
+                chosen = project.utterances[0]
+            else:
+                current_idx = next(
+                    (
+                        idx
+                        for idx, item in enumerate(project.utterances)
+                        if item.id == self._selected_utterance_id
+                    ),
+                    0,
+                )
+                if current_idx <= 0:
+                    return None
+                chosen = project.utterances[current_idx - 1]
+                self._selected_utterance_id = chosen.id
+        self._notify_state_change()
+        return chosen
+
+    def select_next_pending(self) -> Utterance | None:
+        """Select the next pending utterance after current selection (wrapping around)."""
+        with self._lock:
+            project, _ = self._require_project_idle()
+            utterances = project.utterances
+            if not utterances:
+                return None
+
+            current_idx = -1
+            if self._selected_utterance_id is not None:
+                current_idx = next(
+                    (
+                        idx
+                        for idx, item in enumerate(utterances)
+                        if item.id == self._selected_utterance_id
+                    ),
+                    -1,
+                )
+
+            ordered_indices = [
+                *range(current_idx + 1, len(utterances)),
+                *range(0, max(current_idx + 1, 0)),
+            ]
+            chosen: Utterance | None = None
+            for idx in ordered_indices:
+                candidate = utterances[idx]
+                if candidate.status == UtteranceStatus.PENDING:
+                    chosen = candidate
+                    self._selected_utterance_id = candidate.id
+                    break
+        if chosen is not None:
+            self._notify_state_change()
+        return chosen
+
+    def start_recording(self) -> str:
+        """Start capturing audio for the currently selected utterance."""
+        with self._lock:
+            if self._is_recording:
+                raise ValidationError("Recording is already in progress")
+            project, _, utterance = self._require_selected_idle()
+            self._is_recording = True
+            self._recording_utterance_id = utterance.id
+            audio_spec = project.audio_spec
+            target_id = utterance.id
+        self._notify_state_change()
+
+        try:
+            self._audio_device.start_recording(audio_spec)
+        except Exception:
+            with self._lock:
+                self._is_recording = False
+                self._recording_utterance_id = None
+            self._notify_state_change()
+            raise
+
+        self._emit_log(f"Recording started for [{target_id}]...")
+        return target_id
+
+    def stop_recording(self) -> RecordingOutcome:
+        """Stop capturing, validate PCM audio, atomically save WAV, and update project.json."""
+        with self._lock:
+            if not self._is_recording or self._recording_utterance_id is None:
+                raise ValidationError("Recording is not in progress")
+            if self._project is None or self._project_dir is None:
+                raise ValidationError("No project is currently loaded")
+            project = self._project
+            project_dir = self._project_dir
+            utterance_id = self._recording_utterance_id
+            self._is_busy = True
+        self._notify_state_change()
+
+        try:
+            buffer = self._audio_device.stop_recording()
+            metadata = validate_audio_buffer(buffer, expected_spec=project.audio_spec)
+            relpath = expected_audio_relpath(utterance_id)
+            self._wav_repo.write_wav_atomic(
+                project_dir,
+                relpath,
+                buffer,
+                expected_spec=project.audio_spec,
+            )
+            with self._lock:
+                outcome = commit_recording(project, utterance_id, metadata, self._clock)
+            self._script_repo.save_project(project_dir, project)
+            self._emit_log(
+                f"Saved [{outcome.utterance_id}] ({outcome.duration_sec:.2f}s, "
+                f"retakes={outcome.retake_count})"
+            )
+            return outcome
+        finally:
+            with self._lock:
+                self._is_recording = False
+                self._recording_utterance_id = None
+                self._is_busy = False
+            self._notify_state_change()
+
+    def cancel_recording_if_active(self) -> None:
+        """Stop any active recording stream cleanly without persisting (for shutdown cleanup)."""
+        with self._lock:
+            if not self._is_recording:
+                return
+        try:
+            self._audio_device.stop_recording()
+        except SeimonError:
+            pass
+        finally:
+            with self._lock:
+                self._is_recording = False
+                self._recording_utterance_id = None
+            self._notify_state_change()
+
+    def play_selected(self) -> None:
+        """Play back the existing WAV recording for the selected utterance."""
+        with self._lock:
+            project, project_dir, utterance = self._require_selected_idle()
+            if utterance.audio_relpath is None:
+                raise ValidationError(f"Utterance '{utterance.id}' has no recording to play")
+            audio_relpath = utterance.audio_relpath
+            audio_spec = project.audio_spec
+            utterance_id = utterance.id
+            self._is_playing = True
+        self._notify_state_change()
+
+        try:
+            buffer, _ = self._wav_repo.read_wav(
+                project_dir,
+                audio_relpath,
+                expected_spec=audio_spec,
+            )
+            self._emit_log(f"Playing [{utterance_id}]...")
+            self._audio_device.play(buffer)
+        finally:
+            with self._lock:
+                self._is_playing = False
+            self._notify_state_change()
+
+    def skip_selected(self) -> RecordingOutcome:
+        """Mark the selected utterance as skipped and persist project.json."""
+        with self._lock:
+            project, project_dir, utterance = self._require_selected_idle()
+            utterance_id = utterance.id
+            self._is_busy = True
+        self._notify_state_change()
+
+        try:
+            with self._lock:
+                outcome = mark_skipped(project, utterance_id, self._clock)
+            self._script_repo.save_project(project_dir, project)
+            self._emit_log(f"Skipped [{utterance_id}]")
+            return outcome
+        finally:
+            with self._lock:
+                self._is_busy = False
+            self._notify_state_change()
+
+    def discard_selected(self) -> RecordingOutcome:
+        """Reset the selected utterance to pending, save project.json, and remove old WAV."""
+        with self._lock:
+            project, project_dir, utterance = self._require_selected_idle()
+            utterance_id = utterance.id
+            old_relpath = utterance.audio_relpath
+            self._is_busy = True
+        self._notify_state_change()
+
+        try:
+            with self._lock:
+                outcome = discard_recording(project, utterance_id, self._clock)
+            self._script_repo.save_project(project_dir, project)
+            if old_relpath is not None:
+                self._wav_repo.delete_wav(project_dir, old_relpath)
+            self._emit_log(f"Discarded recording for [{utterance_id}]")
+            return outcome
+        finally:
+            with self._lock:
+                self._is_busy = False
+            self._notify_state_change()
+
+    def export_bundle(
+        self,
+        out_dir: str | Path,
+        *,
+        eval_ratio: float = DEFAULT_EVAL_RATIO,
+        seed: int = DEFAULT_SEED,
+        base_model: str = DEFAULT_BASE_MODEL,
+        drive_root: str = DEFAULT_DRIVE_ROOT,
+    ) -> ExportResult:
+        """Export recorded utterances and Colab notebook into <out_dir>/whisper_lora/."""
+        with self._lock:
+            project, project_dir = self._require_project_idle()
+            self._is_busy = True
+        self._notify_state_change()
+
+        try:
+            options = ExportOptions(
+                base_model=base_model,
+                language=project.language,
+                eval_ratio=eval_ratio,
+                seed=seed,
+                drive_root=drive_root,
+            )
+            plan = build_export_plan(project, options)
+            result = self._export_repo.export_bundle(
+                project_dir,
+                Path(out_dir),
+                plan,
+                expected_spec=project.audio_spec,
+            )
+            self._emit_log(
+                f"Exported whisper_lora to {result.bundle_root} "
+                f"(total={result.total_count}, train={result.train_count}, "
+                f"validation={result.validation_count})"
+            )
+            return result
+        finally:
+            with self._lock:
+                self._is_busy = False
+            self._notify_state_change()
+
+    def run_training(
+        self,
+        *,
+        on_progress: Callable[[str], None] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Extension hook for Phase 5 local Whisper LoRA training."""
+        with self._lock:
+            project, project_dir = self._require_project_idle()
+            if self._train_runner is None:
+                raise TrainingRuntimeError(
+                    "Local LoRA training is not available yet (scheduled for Phase 5). "
+                    "Use 'whisper_lora/ export' for Google Colab training."
+                )
+            runner = self._train_runner
+            self._is_busy = True
+        self._notify_state_change()
+
+        def _forward_progress(message: str) -> None:
+            self._emit_log(message)
+            if on_progress is not None:
+                on_progress(message)
+
+        try:
+            return runner(
+                project_dir=project_dir,
+                project=project,
+                on_progress=_forward_progress,
+                **kwargs,
+            )
+        finally:
+            with self._lock:
+                self._is_busy = False
+            self._notify_state_change()
+
+    def run_evaluation(
+        self,
+        *,
+        on_progress: Callable[[str], None] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Extension hook for Phase 6 CER evaluation."""
+        with self._lock:
+            project, project_dir = self._require_project_idle()
+            if self._eval_runner is None:
+                raise TrainingRuntimeError(
+                    "CER evaluation is not available yet (scheduled for Phase 6)."
+                )
+            runner = self._eval_runner
+            self._is_busy = True
+        self._notify_state_change()
+
+        def _forward_progress(message: str) -> None:
+            self._emit_log(message)
+            if on_progress is not None:
+                on_progress(message)
+
+        try:
+            return runner(
+                project_dir=project_dir,
+                project=project,
+                on_progress=_forward_progress,
+                **kwargs,
+            )
+        finally:
+            with self._lock:
+                self._is_busy = False
+            self._notify_state_change()
