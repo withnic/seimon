@@ -6,33 +6,172 @@
 
 | 用語 | 意味・制約 |
 | :---- | :---- |
-|  |  |
+| **Project** | 1 つの台本と録音音声群・出力成果物を管理するローカル作業ディレクトリ。ルート直下の `project.json` を正本とする。 |
+| **Utterance** | 1 発話単位のデータ。ゼロ埋め 3 桁以上連番の `id`（`001`, `002`, ...、1000 件以上は桁数揃え）、正規化済みテキスト `text`、状態 `status`、音声相対パス `audio_relpath`、音声長 `duration_sec`、録音日時 `recorded_at`、録り直し回数 `retake_count` を持つ。 |
+| **ScriptSource** | 入力台本ファイル（`.txt` / `.csv` / `.jsonl`）。UTF-8 必須。空行・`#` コメント行（`.txt` 時）を除外し、1 発話 1〜500 文字とする。 |
+| **AudioSpec** | Whisper 学習・推論の標準 WAV 仕様。サンプリングレート `16000` Hz、チャンネル数 `1`（モノラル）、サンプル幅 `2` バイト（16-bit signed PCM WAV）。長さは `0.2` 秒以上 `30.0` 秒以下（Whisper の 30 秒窓制約）。 |
+| **ExportBundle** | Google Colab / ローカル学習共通の自己完結データセット束（`whisper_lora/`）。`dataset/metadata.csv`, `dataset/audio/<id>.wav`, `train_config.json`, `train_colab.ipynb` で構成する。 |
+| **TrainConfig** | Whisper LoRA 学習設定。ベースモデル名、言語（既定 `"ja"`）、LoRA パラメータ（`r`, `alpha`, `dropout`, `target_modules`）、学習率・エポック数・バッチサイズ・`eval_ratio`・乱数シード等を保持する。 |
+| **EvalReport** | 検証用発話に対する文字起こしと CER（文字誤り率）の集計結果 JSON。学習後モデル単体およびベースモデル比較のメトリクスを含む。 |
 
 ## 2. エンティティ・永続化設計（ファイル / データベース）
 
-<!-- ローカルファイル形式（JSON / TOML 等）または DB テーブル定義・リレーション・インデックス・マイグレーション方針を記述する -->
+データベース（SQLite 等）は使用せず、プロジェクトディレクトリ配下のローカルファイル（UTF-8 BOM なし・LF 改行）で完結させる。
+
+### 2.1 プロジェクトディレクトリ構成
+
+```text
+<project_dir>/
+├── project.json          # Project & Utterance 一覧マニフェスト
+├── audio/
+│   ├── 001.wav           # 16kHz / mono / 16-bit PCM WAV
+│   └── 002.wav
+└── outputs/              # ローカル学習・評価の出力先
+    ├── lora_adapter/     # PEFT LoRA アダプタ重み
+    ├── merged_model/     # アダプタをマージした Hugging Face 形式モデル
+    └── eval_report.json  # 評価結果レポート
+```
+
+### 2.2 `project.json` スキーマ（`version: 1`）
 
 ```json
 {
-  "version": 1
+  "version": 1,
+  "project_name": "my_voice_dataset",
+  "language": "ja",
+  "created_at": "2026-12-06T16:30:00+09:00",
+  "updated_at": "2026-12-06T16:45:00+09:00",
+  "audio_spec": {
+    "sample_rate": 16000,
+    "channels": 1,
+    "sample_width_bytes": 2
+  },
+  "utterances": [
+    {
+      "id": "001",
+      "text": "おはようございます。今日の天気を確認します。",
+      "status": "recorded",
+      "audio_relpath": "audio/001.wav",
+      "duration_sec": 2.84,
+      "recorded_at": "2026-12-06T16:35:10+09:00",
+      "retake_count": 1
+    },
+    {
+      "id": "002",
+      "text": "次のタスクに進んでください。",
+      "status": "pending",
+      "audio_relpath": null,
+      "duration_sec": null,
+      "recorded_at": null,
+      "retake_count": 0
+    }
+  ]
 }
 ```
+
+### 2.3 エクスポート束 `whisper_lora/` の構造
+
+ユーザーが Google Drive の `MyDrive/whisper_lora/` へアップロードするだけで Colab 上でそのまま学習できる構成として出力する。
+
+```text
+whisper_lora/
+├── train_colab.ipynb     # nbformat v4 JSON（Drive マウント〜LoRA 学習〜マージ保存）
+├── train_config.json     # 学習ハイパーパラメータ（ローカル / Colab 共通）
+└── dataset/
+    ├── metadata.csv      # Hugging Face audiofolder 互換（file_name,transcription,split）
+    └── audio/
+        ├── 001.wav
+        ├── 002.wav
+        └── ...
+```
+
+* **`dataset/metadata.csv`**:
+  * ヘッダ: `file_name,transcription,split`（UTF-8・LF・最小限クオート）。
+  * `file_name` は Hugging Face `datasets.load_dataset("audiofolder", data_dir="dataset")` がそのまま解決できるよう、`metadata.csv` からの POSIX 相対パス（例: `audio/001.wav`）を使用する（OS が Windows でも `/` 区切り固定）。
+  * `split` は `train` または `validation`（`eval_ratio` と固定シードにより決定論的に割り当て）。
+* **`train_config.json`** スキーマ例:
+
+```json
+{
+  "version": 1,
+  "base_model": "openai/whisper-large-v3-turbo",
+  "language": "ja",
+  "task": "transcribe",
+  "lora": {
+    "r": 16,
+    "lora_alpha": 32,
+    "lora_dropout": 0.05,
+    "target_modules": ["q_proj", "v_proj"]
+  },
+  "training": {
+    "learning_rate": 1e-4,
+    "num_train_epochs": 5,
+    "per_device_train_batch_size": 4,
+    "per_device_eval_batch_size": 4,
+    "gradient_accumulation_steps": 4,
+    "warmup_steps": 20,
+    "fp16": false,
+    "bf16": true,
+    "gradient_checkpointing": true,
+    "eval_ratio": 0.1,
+    "seed": 42
+  },
+  "colab": {
+    "drive_root": "/content/drive/MyDrive/whisper_lora"
+  }
+}
+```
+
+* **`train_colab.ipynb`**:
+  * `nbformat: 4`, `nbformat_minor: 5` の有効な Jupyter Notebook JSON。
+  * セル構成: (1) 概要 Markdown、(2) Google Drive マウント＆パス確認（`/content/drive/MyDrive/whisper_lora`）、(3) 依存パッケージインストール（`transformers`, `peft`, `datasets`, `accelerate`, `soundfile`, `librosa`, `jiwer` 等）、(4) `train_config.json` と `dataset/metadata.csv` 読み込み（`audiofolder` 互換）、(5) Whisper LoRA 学習ループ（VRAM に応じて `bf16`/`fp16` 自動判定）、(6) アダプタ保存およびマージ済みモデルの `outputs/merged_model/` 保存＋簡易推論確認。
 
 ## 3. バリデーション・セキュリティ制約
 
 * **許可される入力形式**:
-* **拒否する入力（パストラバーサル / SQL・コマンドインジェクション / 境界外値）**:
+  * 台本ファイル: `.txt`（1 行 1 発話、前後の空白除去、`#` 開始行と空行をスキップ）、`.csv`（`text` または `transcription` 列が必須）、`.jsonl`（各行 JSON オブジェクトの `text` または `transcription` 文字列が必須）。いずれも UTF-8（BOM あり入力は先頭 BOM を剥がして受け付け可、出力は常に BOM なし）とする。
+  * 発話テキスト: 制御文字（`\r`, `\n`, `\t`, NUL 等）を除去・正規化した後、1〜500 文字であること。
+  * 録音 WAV: `16000` Hz / `1` ch / `16-bit` PCM、長さ `0.2 <= duration_sec <= 30.0`。
+* **拒否する入力（パストラバーサル / コマンドインジェクション / 境界外値）**:
+  * プロジェクトルート外または出力先ルート外を指す相対パス（`..`）・絶対パス混入・シンボリックリンクによるルート外脱出・NUL バイト `\0` を含むパス。
+  * 発話数 0 件の台本、ID 重複、許可外拡張子の台本。
+  * エクスポート時に録音済み発話が 2 件未満（`train` と `validation` を各 1 件以上確保できないためエラーとする）。
+  * CSV 出力における数式インジェクション対策は不要（学習用書き起こし本文を改変すると正解ラベルが壊れるため、書き起こし本文は改変せず標準 CSV エスケープのみ行う）。ただし `file_name` には `audio/<id>.wav` 以外の文字列を許可しない。
+  * 学習パラメータの境界外値（`learning_rate <= 0`, `num_train_epochs < 1`, `lora.r < 1`, `0.0 < eval_ratio < 0.5` の範囲外など）。
 * **デフォルト値・NULL / 空値の扱い**:
+  * 未録音の発話: `status = "pending"`, `audio_relpath = null`, `duration_sec = null`, `recorded_at = null`, `retake_count = 0`。
+  * スキップされた発話: `status = "skipped"`（後から録音して `recorded` に復帰可能）。
+  * `project_name` 省略時は台本ファイル名（拡張子なし）をサニタイズして採用。
 
 ## 4. 状態遷移・処理フロー
 
-| 状態 | 条件 | 期待される挙動 |
+### 4.1 発話（`Utterance`）の状態遷移
+
+| 状態 | トリガー / 条件 | 遷移後・期待される挙動 |
 | :---- | :---- | :---- |
-|  |  |  |
+| `pending` | 録音完了＆WAV 仕様検証通過（`0.2s <= duration <= 30.0s`） | `recorded` に遷移。一時ファイルへ書き出し後に `audio/<id>.wav` へ原子的置換し、`audio_relpath`, `duration_sec`, `recorded_at` を更新。`retake_count` は `0` のまま。 |
+| `pending` | スキップ操作 | `skipped` に遷移。エクスポート対象外。 |
+| `recorded` | 個別録り直し完了＆WAV 仕様検証通過 | `recorded` のまま、`audio/<id>.wav` を一時ファイル経由で原子的に上書きし、`retake_count += 1`、`duration_sec`, `recorded_at` を更新。録音途中キャンセルや失敗時は旧 WAV を保持する。 |
+| `recorded` | スキップ / 録音破棄操作 | `skipped`（または削除して `pending`）へ戻せる。破棄時は音声ファイルを削除し `audio_relpath = null`, `duration_sec = null` に戻す。 |
+| `skipped` | 後から録音を実行＆検証通過 | `recorded` に遷移。 |
+
+### 4.2 エクスポート・学習・評価のデータフロー
+
+1. `Project` から `status == "recorded"` の発話のみを抽出し、元 WAV の実在・AudioSpec・境界内パスを再検証する。
+2. 固定シード `seed` と `eval_ratio` で決定論的に `train` / `validation` に分割する（両 split に最低 1 件保証）。
+3. 一時出力または直接出力先ディレクトリへ `dataset/audio/<id>.wav` をコピーし、`dataset/metadata.csv`、`train_config.json`、`train_colab.ipynb` を書き出す。
+4. ローカル学習（`training`）は `dataset/metadata.csv` と `train_config.json` を入力に LoRA 学習を行い、`outputs/lora_adapter/` と `outputs/merged_model/` を出力する。
+5. 評価（`evaluation`）は `validation` 分割に対して推論し、`outputs/eval_report.json` に CER とサンプルごとの比較結果を保存する。
 
 ## 5. エラー方針・終了コード
 
+Core 層は例外型（`shared/errors.py` に定義するドメイン例外）を送出し、Presentation 層（CLI / GUI）で終了コードやユーザー向けメッセージ・ダイアログへ変換する。
+
 | コード | 種別 | 発生条件 |
 | :---- | :---- | :---- |
-| `0` | 正常終了 | |
-| `1` | 一般エラー / バリデーション失敗 | |
+| `0` | 正常終了 | コマンド / GUI 処理が正常に完了した |
+| `1` | 一般エラー / バリデーション失敗 | 台本形式不正、発話 0 件、録音件数不足、WAV 仕様違反、学習設定値エラー |
+| `2` | CLI 引数エラー | `argparse` による不正なフラグ・必須引数欠落 |
+| `3` | セキュリティ / パス境界違反 | パストラバーサル、ルート外シンボリックリンク、NUL バイト混入 |
+| `4` | 音声デバイス / I/O エラー | マイク未接続、再生デバイスエラー、`sounddevice` 録音/再生失敗 |
+| `5` | 学習・評価ランタイムエラー | ML 依存（`torch`/`transformers`/`peft`）未導入、CUDA/メモリ不足、モデル読み込み失敗 |
