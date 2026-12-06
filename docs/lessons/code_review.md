@@ -9,6 +9,7 @@
 - 対話録音セッションでのテイク検証失敗 → 録音直後の `ValidationError`（短すぎ・長すぎ等）はセッション全体を終了コード `1` で落とさず、そのテイクだけを破棄して同一発話のメニューへ戻すこと。
 - WAV ファイルと `project.json` の更新順序 → 録音確定時は「WAV 原子的置換 → `project.json` 保存」、録音破棄時は「`project.json` で `pending` 確定 → WAV 削除」の順にし、`project.json` が欠損 WAV を指す不整合を防ぐこと。
 - プロジェクト内サブディレクトリ（`audio/` 等）のパス検証 → `resolve()` がルート内であっても途中のシンボリックリンク／ジャンクションによる別ファイル上書きを防ぐため、親からターゲットまでの各コンポーネントでリンク／ジャンクションを拒否すること。
+- 任意出力パス（`eval --out` 等）の相対パス解決 → 既存ファイルの有無や接頭辞でプロジェクト基準と CWD 基準を切り替えず、省略時のみ `<project_dir>/outputs/...`、明示指定の相対パスは一貫して CWD 基準に統一し、解決先がプロジェクト内に入る場合は途中のリンク／ジャンクション検査を適用すること。
 - 録音ストリーム等のリソース解放 → 録音開始から停止までの入力待ち区間は `try/finally`（または例外時クリーンアップ）で `stop_recording()` を必ず呼び、中断時にデバイスストリームを開放し漏らさないこと。
 - 非同期 GUI における録音開始・停止・終了クリーンアップの排他 → デバイスの `start_recording()` 完了前に `is_recording = True` を公開すると開く前の `stop_recording()` と競合してストリームがリークするため、デバイス起動中は `is_busy` で操作をロックし、起動成功後にのみ `is_recording = True` へ遷移させ、`cancel_recording_if_active()` も `is_busy` を尊重すること。
 - GUI ウィンドウの終了処理（WM_DELETE_WINDOW） → `is_busy` の間は `root.destroy()` を即時実行せず、進行中の書き込み・エクスポート・録音起動が完了するまで `root.after(...)` で待機してから `cancel_recording_if_active()` と破棄を行うこと（daemon スレッドの途中打ち切りによる `project.json`・WAV・エクスポートの不整合やストリームリークを防ぐため）。
@@ -27,3 +28,4 @@
 - Whisper への `language` 受け渡し → プロジェクト側で `ja-JP` 等の地域付きコードを許容する場合でも、`WhisperProcessor` へ渡すエクスポート・学習設定では主言語コード（例: `ja`）へ正規化すること。
 - Whisper 学習データローダの `datasets>=4` 音声デコード → `load_dataset("audiofolder")` + `Audio()` の自動デコードは `torchcodec` と FFmpeg を要求するため、ローカル学習では `Dataset.from_list` と標準 `wave` + `numpy` による 16kHz/mono/16-bit WAV 直接デコードを用いること（`uv sync --extra train` だけで完結させるため）。
 - Whisper Seq2Seq Collator の先頭トークン除去 → `tokenizer.bos_token_id`（`<|endoftext|>`）ではなく `model.config.decoder_start_token_id`（`<|startoftranscript|>`）と `labels[:, 0]` を比較して取り除くこと（`bos_token_id` 判定では先頭が除去されず学習時のデコーダ入力で `<|startoftranscript|>` が二重になり推論とずれるため）。
+- 評価モデル引数のローカルパス / Hub ID 判別 → 絶対パス・区切り文字・`outputs/` 等のローカルパス形式が存在しない場合に Hugging Face Hub ID としてネットワーク問い合わせへ流さず、推論前に `ValidationError`（終了コード 1）で学習実行やパス確認を案内すること。

@@ -40,7 +40,7 @@ Core（features/*/model.py, features/*/service.py）  ←──  Infra（feature
 2 つ以上の機能が共有する純粋な基盤のみを配置し、業務ロジックは置かない。なお、`path_guard.py` と `manifest_io.py` はファイルシステム操作を含む Infra 向け基盤であるため、Core 層（`features/*/service.py`, `features/*/model.py`）からの import を禁止する。
 
 * `errors.py`: ドメイン例外階層（終了コード 1, 3, 4, 5 に対応）
-* `path_guard.py`: ルートディレクトリ境界検証（`resolve()` 後の containment チェック、シンボリックリンク脱出・`..`・NUL バイト拒否、Infra 層専用）
+* `path_guard.py`: ルートディレクトリ境界検証（`resolve()` 後の containment チェック、シンボリックリンク／ジャンクション脱出（`is_link_or_junction` / `reject_links_under` / `resolve_guarded_child` による途中リンク拒否を含む）・`..`・NUL バイト拒否、Infra 層専用）
 * `clock.py`: `Clock` プロトコルとシステム実装（テスト時は偽時計 `FakeClock` を注入し実時間を待たない）
 * `manifest_io.py`: UTF-8（BOM なし）・LF 統一の JSON 原子的読み書きヘルパー（Infra 層専用）
 

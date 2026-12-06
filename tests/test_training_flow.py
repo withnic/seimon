@@ -23,10 +23,10 @@ from seimon.features.training.repository import (
     HuggingFaceWhisperLoRATrainer,
     ProgressCallback,
     _replace_dir_safely,
-    _resolve_guarded_child,
 )
 from seimon.gui.controller import GuiController
 from seimon.shared.errors import SecurityBoundaryError, TrainingRuntimeError, ValidationError
+from seimon.shared.path_guard import resolve_guarded_child
 
 
 class FakeClock:
@@ -397,7 +397,7 @@ def test_training_infra_converts_oserror_to_validation_error(
 
     monkeypatch.setattr(Path, "resolve", _raise_oserror)
     with pytest.raises(ValidationError, match="Cannot resolve path"):
-        _resolve_guarded_child(project_dir, "outputs/dataset")
+        resolve_guarded_child(project_dir, "outputs/dataset")
 
     err = io.StringIO()
     code = run_cli(

@@ -44,7 +44,14 @@ from seimon.shared.errors import (
     TrainingRuntimeError,
     ValidationError,
 )
-from seimon.shared.path_guard import ensure_within_root, reject_nul_bytes, resolve_within_root
+from seimon.shared.path_guard import (
+    ensure_within_root,
+    is_link_or_junction,
+    reject_links_under,
+    reject_nul_bytes,
+    resolve_guarded_child,
+    resolve_within_root,
+)
 
 ProgressCallback = Callable[[str], None]
 
@@ -76,44 +83,6 @@ def _cleanup_tmp(tmp_path: Path | None) -> None:
                 tmp_path.unlink()
         except OSError:
             pass
-
-
-def _is_link_or_junction(path: Path) -> bool:
-    """Return True if path is a symlink or Windows directory junction."""
-    if path.is_symlink():
-        return True
-    is_junction_fn = getattr(path, "is_junction", None)
-    if callable(is_junction_fn) and is_junction_fn():
-        return True
-    if path.exists():
-        resolved = os.path.normcase(str(path.resolve()))
-        expected = os.path.normcase(str(path.parent.resolve() / path.name))
-        if resolved != expected:
-            return True
-    return False
-
-
-def _reject_links_under(root_resolved: Path, raw_target: Path, label: str) -> None:
-    current = raw_target
-    while current != root_resolved:
-        if _is_link_or_junction(current):
-            raise SecurityBoundaryError(f"Symlink or junction is not allowed in path: {label}")
-        if current.parent == current:
-            break
-        current = current.parent
-
-
-def _resolve_guarded_child(root_dir: Path, relpath: str) -> Path:
-    try:
-        root_resolved = root_dir.resolve()
-        resolve_within_root(root_dir, relpath)
-        raw_target = root_resolved / Path(relpath)
-        _reject_links_under(root_resolved, raw_target, relpath)
-        return raw_target
-    except SeimonError:
-        raise
-    except OSError as exc:
-        raise ValidationError(f"Cannot resolve path '{relpath}' under '{root_dir}': {exc}") from exc
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -276,7 +245,7 @@ def _read_wav_as_float32(
 
 def _replace_dir_safely(staging_dir: Path, target_dir: Path) -> None:
     """Atomically replace target_dir with staging_dir without leaving stale files."""
-    if _is_link_or_junction(target_dir):
+    if is_link_or_junction(target_dir):
         raise SecurityBoundaryError(
             f"Symlink or junction is not allowed at output path: {target_dir}"
         )
@@ -320,15 +289,15 @@ def _resolve_config_within_project(project_dir: Path, config_path: Path) -> Path
         if config_path.is_absolute():
             resolved = ensure_within_root(project_dir, config_path)
             rel_lexical = resolved.relative_to(root_resolved)
-            _reject_links_under(root_resolved, root_resolved / rel_lexical, str(config_path))
+            reject_links_under(root_resolved, root_resolved / rel_lexical, str(config_path))
             if config_path.is_relative_to(project_dir):
-                _reject_links_under(
+                reject_links_under(
                     root_resolved,
                     root_resolved / config_path.relative_to(project_dir),
                     str(config_path),
                 )
             elif config_path.is_relative_to(root_resolved):
-                _reject_links_under(root_resolved, config_path, str(config_path))
+                reject_links_under(root_resolved, config_path, str(config_path))
             return resolved
 
         candidate_in_project = project_dir / config_path
@@ -336,11 +305,11 @@ def _resolve_config_within_project(project_dir: Path, config_path: Path) -> Path
         has_in_cwd = config_path.exists() or config_path.is_symlink()
 
         if has_in_project or not has_in_cwd:
-            return _resolve_guarded_child(project_dir, config_path.as_posix())
+            return resolve_guarded_child(project_dir, config_path.as_posix())
 
         resolved = ensure_within_root(project_dir, config_path)
         rel_lexical = resolved.relative_to(root_resolved)
-        _reject_links_under(root_resolved, root_resolved / rel_lexical, str(config_path))
+        reject_links_under(root_resolved, root_resolved / rel_lexical, str(config_path))
         return resolved
     except SeimonError:
         raise
@@ -409,11 +378,11 @@ def prepare_local_dataset(
         )
 
     try:
-        _resolve_guarded_child(project_dir, "outputs")
-        dataset_dir = _resolve_guarded_child(project_dir, DEFAULT_DATASET_RELPATH)
-        audio_out_dir = _resolve_guarded_child(project_dir, f"{DEFAULT_DATASET_RELPATH}/audio")
+        resolve_guarded_child(project_dir, "outputs")
+        dataset_dir = resolve_guarded_child(project_dir, DEFAULT_DATASET_RELPATH)
+        audio_out_dir = resolve_guarded_child(project_dir, f"{DEFAULT_DATASET_RELPATH}/audio")
         audio_out_dir.mkdir(parents=True, exist_ok=True)
-        metadata_path = _resolve_guarded_child(
+        metadata_path = resolve_guarded_child(
             project_dir, f"{DEFAULT_DATASET_RELPATH}/metadata.csv"
         )
     except SeimonError:
@@ -430,7 +399,7 @@ def prepare_local_dataset(
         rel_wav = f"{DEFAULT_DATASET_RELPATH}/audio/{entry.utterance_id}.wav"
         try:
             src_path = wav_repo.resolve_audio_path(project_dir, entry.src_relpath)
-            target_wav = _resolve_guarded_child(project_dir, rel_wav)
+            target_wav = resolve_guarded_child(project_dir, rel_wav)
         except SeimonError:
             raise
         except OSError as exc:
@@ -452,7 +421,7 @@ def prepare_local_dataset(
 
     try:
         for item in sorted(audio_out_dir.iterdir(), key=lambda p: p.name):
-            if _is_link_or_junction(item):
+            if is_link_or_junction(item):
                 raise SecurityBoundaryError(
                     f"Symlink or junction is not allowed in dataset audio directory: {item.name}"
                 )
@@ -491,7 +460,7 @@ def load_dataset_rows(
     if not is_dir:
         raise ValidationError(f"Dataset directory does not exist: {dataset_dir}")
 
-    metadata_path = _resolve_guarded_child(dataset_dir, "metadata.csv")
+    metadata_path = resolve_guarded_child(dataset_dir, "metadata.csv")
     raw_csv = _read_bounded_utf8_text(metadata_path, _MAX_METADATA_CSV_BYTES, "metadata.csv")
 
     rows: list[DatasetRowSummary] = []
@@ -527,7 +496,7 @@ def load_dataset_rows(
 
     wav_repo = WavRepository()
     for row in rows:
-        _resolve_guarded_child(dataset_dir, row.file_name)
+        resolve_guarded_child(dataset_dir, row.file_name)
         wav_repo.read_wav_metadata(dataset_dir, row.file_name, expected_spec=expected_spec)
 
     return tuple(rows)
@@ -633,10 +602,10 @@ class HuggingFaceWhisperLoRATrainer:
         if ".." in project_dir.parts or ".." in dataset_dir.parts:
             raise SecurityBoundaryError("Parent traversal ('..') is not allowed in training paths")
 
-        _resolve_guarded_child(dataset_dir, "metadata.csv")
-        checkpoints_dir = _resolve_guarded_child(project_dir, plan.checkpoints_relpath)
-        adapter_dir = _resolve_guarded_child(project_dir, plan.lora_adapter_relpath)
-        merged_dir = _resolve_guarded_child(project_dir, plan.merged_model_relpath)
+        resolve_guarded_child(dataset_dir, "metadata.csv")
+        checkpoints_dir = resolve_guarded_child(project_dir, plan.checkpoints_relpath)
+        adapter_dir = resolve_guarded_child(project_dir, plan.lora_adapter_relpath)
+        merged_dir = resolve_guarded_child(project_dir, plan.merged_model_relpath)
 
         cfg = plan.config
         cuda_available = bool(torch.cuda.is_available())
@@ -731,7 +700,7 @@ class HuggingFaceWhisperLoRATrainer:
             )
 
             def prepare_sample(batch: dict[str, Any]) -> dict[str, Any]:
-                wav_path = _resolve_guarded_child(dataset_dir, batch["file_name"])
+                wav_path = resolve_guarded_child(dataset_dir, batch["file_name"])
                 audio_array, sample_rate = _read_wav_as_float32(wav_path, expected_spec)
                 features = processor.feature_extractor(
                     audio_array,

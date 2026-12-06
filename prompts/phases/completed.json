@@ -30,6 +30,12 @@
       "at": "2026-12-06T10:02:05Z",
       "source": "run",
       "run_id": "20261206T080418Z-580301f33d6dd252"
+    },
+    "06_evaluation_and_integration": {
+      "status": "completed",
+      "at": "2026-12-06T10:15:17Z",
+      "source": "run",
+      "run_id": "20261206T080418Z-580301f33d6dd252"
     }
   }
 }

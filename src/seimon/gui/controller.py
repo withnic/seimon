@@ -684,6 +684,7 @@ class GuiController:
             )
             if result.report.cer_delta is not None:
                 msg += f", cer_delta={result.report.cer_delta:+.4f}"
+            msg += f", report={result.report_path}"
             _forward_progress(msg)
             return result
         finally:

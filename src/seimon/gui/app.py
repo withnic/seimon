@@ -330,12 +330,13 @@ class SeimonApp:
 
         eval_tab = ttk.Frame(notebook, padding=8)
         eval_tab.columnconfigure(1, weight=1)
-        eval_tab.rowconfigure(4, weight=1)
+        eval_tab.rowconfigure(5, weight=1)
         notebook.add(eval_tab, text="評価（CER）")
 
         self._eval_model_var = tk.StringVar(value=DEFAULT_EVAL_MODEL_RELPATH)
         self._eval_compare_base_var = tk.BooleanVar(value=False)
         self._eval_base_model_var = tk.StringVar(value=DEFAULT_BASE_MODEL)
+        self._eval_dataset_var = tk.StringVar(value="")
 
         ttk.Label(eval_tab, text="評価モデル:").grid(
             row=0, column=0, sticky="w", padx=(0, 6), pady=2
@@ -359,14 +360,30 @@ class SeimonApp:
         self._entry_eval_base_model = ttk.Entry(eval_tab, textvariable=self._eval_base_model_var)
         self._entry_eval_base_model.grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
 
+        ttk.Label(eval_tab, text="データセット (任意):").grid(
+            row=2, column=0, sticky="w", padx=(0, 6), pady=2
+        )
+        self._entry_eval_dataset = ttk.Entry(eval_tab, textvariable=self._eval_dataset_var)
+        self._entry_eval_dataset.grid(row=2, column=1, sticky="ew", pady=2)
+        self._btn_browse_eval_dataset = ttk.Button(
+            eval_tab,
+            text="選択...",
+            command=self._handle_browse_eval_dataset,
+        )
+        self._btn_browse_eval_dataset.grid(row=2, column=2, padx=(6, 0), pady=2)
+
         eval_actions = ttk.Frame(eval_tab)
-        eval_actions.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 4))
+        eval_actions.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(4, 4))
         self._btn_eval = ttk.Button(
             eval_actions,
             text="CER 評価を実行",
             command=self._handle_eval,
         )
         self._btn_eval.grid(row=0, column=0, padx=(0, 10))
+        ttk.Label(
+            eval_actions,
+            text="※データセット未指定時は outputs/dataset/ または project.json 分割を使用",
+        ).grid(row=0, column=1, sticky="w")
 
         self._eval_summary_var = tk.StringVar(value="評価未実行")
         ttk.Label(
@@ -374,10 +391,10 @@ class SeimonApp:
             textvariable=self._eval_summary_var,
             justify=tk.LEFT,
             anchor="w",
-        ).grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+        ).grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 4))
 
         eval_tree_frame = ttk.Frame(eval_tab)
-        eval_tree_frame.grid(row=4, column=0, columnspan=3, sticky="nsew")
+        eval_tree_frame.grid(row=5, column=0, columnspan=3, sticky="nsew")
         eval_tree_frame.columnconfigure(0, weight=1)
         eval_tree_frame.rowconfigure(0, weight=1)
 
@@ -564,6 +581,8 @@ class SeimonApp:
             self._entry_eval_model,
             self._btn_browse_eval_model,
             self._chk_compare_base,
+            self._entry_eval_dataset,
+            self._btn_browse_eval_dataset,
         ):
             widget.configure(state=train_input_state)
         eval_base_state = (
@@ -772,11 +791,19 @@ class SeimonApp:
         if selected:
             self._eval_model_var.set(selected)
 
+    def _handle_browse_eval_dataset(self) -> None:
+        selected = self._filedialog.askdirectory(
+            parent=self._root,
+            title="評価用データセットディレクトリを選択",
+        )
+        if selected:
+            self._eval_dataset_var.set(selected)
+
     def _handle_eval(self) -> None:
         model_path = self._eval_model_var.get().strip() or None
         compare_enabled = self._eval_compare_base_var.get()
         compare_base = self._eval_base_model_var.get().strip() or None if compare_enabled else None
-        dataset_dir = self._train_dataset_var.get().strip() or None
+        dataset_dir = self._eval_dataset_var.get().strip() or None
 
         if compare_enabled and compare_base is None:
             self._show_error("CER 評価", "比較するベースモデル名またはパスを指定してください。")

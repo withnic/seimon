@@ -1,9 +1,10 @@
 """Path boundary validation and filename sanitization for Infra layer."""
 
+import os
 import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from seimon.shared.errors import SecurityBoundaryError
+from seimon.shared.errors import SecurityBoundaryError, SeimonError, ValidationError
 
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\s]+')
 _MULTI_UNDERSCORE_RE = re.compile(r"_+")
@@ -64,6 +65,46 @@ def ensure_within_root(root: Path, path: Path) -> Path:
         raise SecurityBoundaryError(f"Path escapes root boundary: {path}")
 
     return path_resolved
+
+
+def is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or Windows directory junction."""
+    if path.is_symlink():
+        return True
+    is_junction_fn = getattr(path, "is_junction", None)
+    if callable(is_junction_fn) and is_junction_fn():
+        return True
+    if path.exists():
+        resolved = os.path.normcase(str(path.resolve()))
+        expected = os.path.normcase(str(path.parent.resolve() / path.name))
+        if resolved != expected:
+            return True
+    return False
+
+
+def reject_links_under(root_resolved: Path, raw_target: Path, label: str) -> None:
+    """Raise SecurityBoundaryError if any path component under root_resolved is a link/junction."""
+    current = raw_target
+    while current != root_resolved:
+        if is_link_or_junction(current):
+            raise SecurityBoundaryError(f"Symlink or junction is not allowed in path: {label}")
+        if current.parent == current:
+            break
+        current = current.parent
+
+
+def resolve_guarded_child(root_dir: Path, relpath: str) -> Path:
+    """Resolve a relative path within root_dir and reject any symlink/junction along the path."""
+    try:
+        root_resolved = root_dir.resolve()
+        resolve_within_root(root_dir, relpath)
+        raw_target = root_resolved / Path(relpath)
+        reject_links_under(root_resolved, raw_target, relpath)
+        return raw_target
+    except SeimonError:
+        raise
+    except OSError as exc:
+        raise ValidationError(f"Cannot resolve path '{relpath}' under '{root_dir}': {exc}") from exc
 
 
 def sanitize_filename(name: str, fallback: str = "seimon_project") -> str:

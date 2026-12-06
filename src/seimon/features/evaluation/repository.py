@@ -1,10 +1,11 @@
 """Infra layer for evaluation target resolution, Whisper inference, and report persistence."""
 
 from collections.abc import Callable, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Protocol
 
 from seimon.features.evaluation.model import (
+    DEFAULT_EVAL_MODEL_RELPATH,
     DEFAULT_EVAL_REPORT_RELPATH,
     EvalExecutionResult,
     EvalItem,
@@ -20,12 +21,7 @@ from seimon.features.export.model import DEFAULT_EVAL_RATIO, DEFAULT_SEED
 from seimon.features.recording.repository import WavRepository
 from seimon.features.script.model import Project
 from seimon.features.training.model import DEFAULT_DATASET_RELPATH
-from seimon.features.training.repository import (
-    _is_link_or_junction,
-    _reject_links_under,
-    _resolve_guarded_child,
-    load_dataset_rows,
-)
+from seimon.features.training.repository import load_dataset_rows
 from seimon.features.training.service import normalize_whisper_language
 from seimon.shared.clock import Clock
 from seimon.shared.errors import (
@@ -35,7 +31,12 @@ from seimon.shared.errors import (
     ValidationError,
 )
 from seimon.shared.manifest_io import write_json_atomic
-from seimon.shared.path_guard import reject_nul_bytes
+from seimon.shared.path_guard import (
+    is_link_or_junction,
+    reject_links_under,
+    reject_nul_bytes,
+    resolve_guarded_child,
+)
 
 ProgressCallback = Callable[[str], None]
 
@@ -159,12 +160,30 @@ class HuggingFaceWhisperTranscriber:
         return hypotheses
 
 
+def _looks_like_local_model_path(cleaned: str) -> bool:
+    """Return True when the model argument clearly denotes a local filesystem path."""
+    if (
+        Path(cleaned).is_absolute()
+        or PurePosixPath(cleaned).is_absolute()
+        or PureWindowsPath(cleaned).is_absolute()
+        or PureWindowsPath(cleaned).drive != ""
+    ):
+        return True
+    if "\\" in cleaned:
+        return True
+    if cleaned in {".", "~"} or cleaned.startswith(("./", ".\\", "~/", "~\\", "/")):
+        return True
+    if cleaned.rstrip("/") == DEFAULT_EVAL_MODEL_RELPATH or cleaned.startswith("outputs/"):
+        return True
+    return cleaned.count("/") >= 2
+
+
 def _resolve_model_argument(
     project_dir: Path,
     model_path_or_id: str,
     label: str,
 ) -> tuple[str, str]:
-    """Validate model path/ID, guard project-relative links, and resolve backend argument."""
+    """Validate model path/ID, guard local links, and reject missing local model paths."""
     cleaned = validate_model_id(model_path_or_id, label)
 
     if ".." in Path(cleaned).parts or ".." in cleaned:
@@ -172,40 +191,57 @@ def _resolve_model_argument(
 
     candidate_path = Path(cleaned)
     try:
-        if not candidate_path.is_absolute():
+        is_drive_or_posix_abs = (
+            PurePosixPath(cleaned).is_absolute()
+            or PureWindowsPath(cleaned).is_absolute()
+            or PureWindowsPath(cleaned).drive != ""
+        )
+        if not candidate_path.is_absolute() and not is_drive_or_posix_abs:
+            guarded = resolve_guarded_child(project_dir, candidate_path.as_posix())
             project_candidate = project_dir / candidate_path
             if project_candidate.exists() or project_candidate.is_symlink():
-                guarded = _resolve_guarded_child(project_dir, candidate_path.as_posix())
                 return str(guarded), candidate_path.as_posix()
+
             if candidate_path.exists() or candidate_path.is_symlink():
-                if _is_link_or_junction(candidate_path):
+                cwd_resolved = Path.cwd().resolve()
+                reject_links_under(cwd_resolved, cwd_resolved / candidate_path, cleaned)
+                if is_link_or_junction(candidate_path):
                     raise SecurityBoundaryError(
                         f"Symlink or junction is not allowed in {label}: {cleaned}"
                     )
                 return str(candidate_path.resolve()), cleaned
+
+            if _looks_like_local_model_path(cleaned):
+                raise ValidationError(
+                    f"Local {label} path does not exist: '{cleaned}'. "
+                    "Run 'seimon train' first or check the path."
+                )
             return cleaned, cleaned
 
-        if candidate_path.exists() or candidate_path.is_symlink():
-            if _is_link_or_junction(candidate_path):
-                raise SecurityBoundaryError(
-                    f"Symlink or junction is not allowed in {label}: {cleaned}"
-                )
-            root_resolved = project_dir.resolve()
-            if candidate_path.is_relative_to(project_dir):
-                _reject_links_under(
-                    root_resolved,
-                    root_resolved / candidate_path.relative_to(project_dir),
-                    cleaned,
-                )
-            elif candidate_path.is_relative_to(root_resolved):
-                _reject_links_under(root_resolved, candidate_path, cleaned)
+        if is_link_or_junction(candidate_path):
+            raise SecurityBoundaryError(f"Symlink or junction is not allowed in {label}: {cleaned}")
+
+        root_resolved = project_dir.resolve()
+        if candidate_path.is_relative_to(project_dir):
+            reject_links_under(
+                root_resolved,
+                root_resolved / candidate_path.relative_to(project_dir),
+                cleaned,
+            )
+        elif candidate_path.is_relative_to(root_resolved):
+            reject_links_under(root_resolved, candidate_path, cleaned)
+
+        if candidate_path.exists():
             return str(candidate_path.resolve()), cleaned
+
+        raise ValidationError(
+            f"Local {label} path does not exist: '{cleaned}'. "
+            "Run 'seimon train' first or check the path."
+        )
     except SeimonError:
         raise
     except OSError as exc:
         raise ValidationError(f"Cannot inspect {label} '{cleaned}': {exc}") from exc
-
-    return cleaned, cleaned
 
 
 def resolve_eval_targets(
@@ -228,13 +264,13 @@ def resolve_eval_targets(
         rows = load_dataset_rows(dataset_dir, expected_spec=project.audio_spec)
         items = select_validation_items_from_dataset(rows)
         audio_paths = tuple(
-            _resolve_guarded_child(dataset_dir, item.audio_relpath) for item in items
+            resolve_guarded_child(dataset_dir, item.audio_relpath) for item in items
         )
         return items, audio_paths
 
     try:
-        default_dataset_dir = _resolve_guarded_child(project_dir, DEFAULT_DATASET_RELPATH)
-        default_metadata_path = _resolve_guarded_child(
+        default_dataset_dir = resolve_guarded_child(project_dir, DEFAULT_DATASET_RELPATH)
+        default_metadata_path = resolve_guarded_child(
             project_dir, f"{DEFAULT_DATASET_RELPATH}/metadata.csv"
         )
         has_default_metadata = default_metadata_path.exists()
@@ -249,7 +285,7 @@ def resolve_eval_targets(
         rows = load_dataset_rows(default_dataset_dir, expected_spec=project.audio_spec)
         items = select_validation_items_from_dataset(rows)
         audio_paths = tuple(
-            _resolve_guarded_child(default_dataset_dir, item.audio_relpath) for item in items
+            resolve_guarded_child(default_dataset_dir, item.audio_relpath) for item in items
         )
         return items, audio_paths
 
@@ -279,42 +315,39 @@ def save_eval_report(
 
     try:
         if out_path is None:
-            _resolve_guarded_child(project_dir, "outputs")
-            target = _resolve_guarded_child(project_dir, DEFAULT_EVAL_REPORT_RELPATH)
+            resolve_guarded_child(project_dir, "outputs")
+            target = resolve_guarded_child(project_dir, DEFAULT_EVAL_REPORT_RELPATH)
         else:
             reject_nul_bytes(out_path)
             if ".." in out_path.parts:
                 raise SecurityBoundaryError(
                     f"Parent traversal ('..') is not allowed in output path: {out_path}"
                 )
+            cwd_resolved = Path.cwd().resolve()
+            raw_abs_target = out_path if out_path.is_absolute() else (Path.cwd() / out_path)
             root_resolved = project_dir.resolve()
-            if not out_path.is_absolute():
-                candidate_in_project = project_dir / out_path
-                if (
-                    candidate_in_project.is_symlink()
-                    or out_path.parts[:1] == ("outputs",)
-                    or candidate_in_project.exists()
-                ):
-                    target = _resolve_guarded_child(project_dir, out_path.as_posix())
-                else:
-                    target = out_path
-            else:
-                target = out_path
-                if target.is_relative_to(project_dir):
-                    _reject_links_under(
-                        root_resolved,
-                        root_resolved / target.relative_to(project_dir),
-                        str(out_path),
-                    )
-                elif target.is_relative_to(root_resolved):
-                    _reject_links_under(root_resolved, target, str(out_path))
+            proj_abs = project_dir if project_dir.is_absolute() else (Path.cwd() / project_dir)
 
-            if _is_link_or_junction(target) or (
-                target.parent.exists() and _is_link_or_junction(target.parent)
+            if raw_abs_target.is_relative_to(proj_abs):
+                reject_links_under(
+                    root_resolved,
+                    root_resolved / raw_abs_target.relative_to(proj_abs),
+                    str(out_path),
+                )
+            elif raw_abs_target.is_relative_to(root_resolved):
+                reject_links_under(root_resolved, raw_abs_target, str(out_path))
+            elif not out_path.is_absolute() and (cwd_resolved / out_path).is_relative_to(
+                root_resolved
+            ):
+                reject_links_under(root_resolved, cwd_resolved / out_path, str(out_path))
+
+            if is_link_or_junction(raw_abs_target) or (
+                raw_abs_target.parent.exists() and is_link_or_junction(raw_abs_target.parent)
             ):
                 raise SecurityBoundaryError(
                     f"Symlink or junction is not allowed in output path: {out_path}"
                 )
+            target = raw_abs_target
 
         if target.exists() and target.is_dir():
             raise ValidationError(f"Output path exists and is a directory: {target}")
@@ -346,6 +379,13 @@ def evaluate_project(
     def _notify(message: str) -> None:
         if progress_cb is not None:
             progress_cb(message)
+
+    if out_path is not None:
+        reject_nul_bytes(out_path)
+        if ".." in out_path.parts:
+            raise SecurityBoundaryError(
+                f"Parent traversal ('..') is not allowed in output path: {out_path}"
+            )
 
     target_arg, target_display_id = _resolve_model_argument(project_dir, model_path_or_id, "model")
     base_arg: str | None = None
@@ -382,5 +422,4 @@ def evaluate_project(
         remove_whitespace=remove_whitespace,
     )
     saved_path = save_eval_report(project_dir, report, out_path=out_path)
-    _notify(f"Saved evaluation report to {saved_path}")
     return EvalExecutionResult(report=report, report_path=str(saved_path))

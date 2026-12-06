@@ -17,7 +17,12 @@ from seimon.features.recording.model import AudioBuffer
 from seimon.features.script.model import AudioSpec, UtteranceStatus
 from seimon.features.training.model import TrainingPlan, TrainingResult
 from seimon.gui.controller import GuiController
-from seimon.shared.errors import AudioDeviceError, SecurityBoundaryError, TrainingRuntimeError
+from seimon.shared.errors import (
+    AudioDeviceError,
+    SecurityBoundaryError,
+    TrainingRuntimeError,
+    ValidationError,
+)
 
 
 class FakeClock:
@@ -249,6 +254,8 @@ def test_e2e_cli_init_record_retake_export_train_eval(tmp_path: Path) -> None:
     stdout_text = out.getvalue()
     assert "corpus_cer=0.0000" in stdout_text
     assert "CER Delta" in stdout_text
+    assert "Saved evaluation report" not in stdout_text
+    assert stdout_text.count("Report saved:") == 1
 
     report_path = project_dir / "outputs" / "eval_report.json"
     assert report_path.is_file()
@@ -387,6 +394,9 @@ def test_e2e_cli_eval_exit_codes_for_empty_validation_and_missing_ml(
         == 0
     )
 
+    # Create outputs/merged_model so zero-utterance and missing-ML checks reach their targets
+    (project_dir / "outputs" / "merged_model").mkdir(parents=True, exist_ok=True)
+
     # Zero recorded utterances -> exit code 1 (ValidationError)
     err = io.StringIO()
     rc_zero = run_cli(
@@ -463,8 +473,15 @@ def test_e2e_cli_eval_rejects_traversal_nul_and_symlink_escape(tmp_path: Path) -
     # Path traversal in --model / --out / --dataset-dir -> exit code 3
     for argv in (
         ["eval", str(project_dir), "--model", "../evil_model"],
-        ["eval", str(project_dir), "--model", "outputs/merged_model", "--out", "../escape.json"],
-        ["eval", str(project_dir), "--model", "outputs/merged_model", "--dataset-dir", "../bad_ds"],
+        ["eval", str(project_dir), "--model", "openai/whisper-tiny", "--out", "../escape.json"],
+        [
+            "eval",
+            str(project_dir),
+            "--model",
+            "openai/whisper-tiny",
+            "--dataset-dir",
+            "../bad_ds",
+        ],
         ["eval", str(project_dir), "--model", "bad\x00model"],
     ):
         err = io.StringIO()
@@ -501,3 +518,236 @@ def test_e2e_cli_eval_rejects_traversal_nul_and_symlink_escape(tmp_path: Path) -
         err=err_link,
     )
     assert rc_link == SecurityBoundaryError.exit_code == 3
+
+
+def _create_dir_link(link_path: Path, target_dir: Path) -> None:
+    try:
+        os.symlink(target_dir, link_path, target_is_directory=True)
+    except OSError:
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],
+            check=True,
+            capture_output=True,
+        )
+
+
+def test_e2e_cli_eval_out_relative_path_always_uses_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("一\n二\n", encoding="utf-8")
+    project_dir = tmp_path / "proj"
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+
+    clock = FakeClock()
+    audio_device = FakeAudioDevice([_pcm(1.0), _pcm(1.0)])
+    assert (
+        run_cli(
+            ["init", str(project_dir), "--script", str(script_file)],
+            clock=clock,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        == 0
+    )
+    assert (
+        run_cli(
+            ["record", str(project_dir)],
+            clock=clock,
+            audio_device=audio_device,
+            inp=io.StringIO("\n\n\n\n\n\n"),
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        == 0
+    )
+
+    monkeypatch.chdir(workdir)
+    transcriber = FakeTranscriberBackend({"openai/whisper-tiny": ["二"]})
+
+    # 1. No existing report.json inside project_dir -> writes to CWD/report.json
+    err = io.StringIO()
+    rc = run_cli(
+        ["eval", str(project_dir), "--model", "openai/whisper-tiny", "--out", "report.json"],
+        clock=clock,
+        transcriber_backend=transcriber,
+        out=io.StringIO(),
+        err=err,
+    )
+    assert rc == 0, err.getvalue()
+    cwd_report = workdir / "report.json"
+    proj_report = project_dir / "report.json"
+    assert cwd_report.is_file()
+    assert not proj_report.exists()
+
+    # 2. Existing report.json inside project_dir -> still writes only to CWD/report.json
+    sentinel = '{"sentinel": true}\n'
+    proj_report.write_text(sentinel, encoding="utf-8")
+    cwd_report.unlink()
+
+    rc_with_existing = run_cli(
+        ["eval", str(project_dir), "--model", "openai/whisper-tiny", "--out", "report.json"],
+        clock=clock,
+        transcriber_backend=transcriber,
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    assert rc_with_existing == 0
+    assert cwd_report.is_file()
+    assert proj_report.read_text(encoding="utf-8") == sentinel
+
+    # 3. CWD-relative path targeting a symlink/junction inside project_dir -> exit code 3
+    monkeypatch.chdir(tmp_path)
+    outside_dir = tmp_path / "outside_out"
+    outside_dir.mkdir()
+    _create_dir_link(project_dir / "outputs", outside_dir)
+
+    err_link = io.StringIO()
+    rc_link = run_cli(
+        [
+            "eval",
+            str(project_dir),
+            "--model",
+            "openai/whisper-tiny",
+            "--out",
+            "proj/outputs/custom.json",
+        ],
+        clock=clock,
+        transcriber_backend=transcriber,
+        out=io.StringIO(),
+        err=err_link,
+    )
+    assert rc_link == SecurityBoundaryError.exit_code == 3
+
+
+def test_e2e_cli_eval_rejects_missing_local_model_paths(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("一\n二\n", encoding="utf-8")
+    project_dir = tmp_path / "proj"
+
+    clock = FakeClock()
+    audio_device = FakeAudioDevice([_pcm(1.0), _pcm(1.0)])
+    assert (
+        run_cli(
+            ["init", str(project_dir), "--script", str(script_file)],
+            clock=clock,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        == 0
+    )
+    assert (
+        run_cli(
+            ["record", str(project_dir)],
+            clock=clock,
+            audio_device=audio_device,
+            inp=io.StringIO("\n\n\n\n\n\n"),
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        == 0
+    )
+
+    transcriber = FakeTranscriberBackend({"outputs/merged_model": ["二"]})
+
+    # Default outputs/merged_model before training -> ValidationError (exit code 1)
+    err_default = io.StringIO()
+    rc_default = run_cli(
+        ["eval", str(project_dir), "--model", "outputs/merged_model"],
+        clock=clock,
+        transcriber_backend=transcriber,
+        out=io.StringIO(),
+        err=err_default,
+    )
+    assert rc_default == ValidationError.exit_code == 1
+    assert "train" in err_default.getvalue()
+    assert transcriber.calls == []
+
+    # Non-existent absolute path in --model -> ValidationError (exit code 1)
+    missing_abs = tmp_path / "does_not_exist_model"
+    err_abs = io.StringIO()
+    rc_abs = run_cli(
+        ["eval", str(project_dir), "--model", str(missing_abs)],
+        clock=clock,
+        transcriber_backend=transcriber,
+        out=io.StringIO(),
+        err=err_abs,
+    )
+    assert rc_abs == ValidationError.exit_code == 1
+    assert "train" in err_abs.getvalue()
+    assert transcriber.calls == []
+
+    # Non-existent absolute path in --compare-base -> ValidationError (exit code 1)
+    (project_dir / "outputs" / "merged_model").mkdir(parents=True, exist_ok=True)
+    err_base = io.StringIO()
+    rc_base = run_cli(
+        [
+            "eval",
+            str(project_dir),
+            "--model",
+            "outputs/merged_model",
+            "--compare-base",
+            str(missing_abs),
+        ],
+        clock=clock,
+        transcriber_backend=transcriber,
+        out=io.StringIO(),
+        err=err_base,
+    )
+    assert rc_base == ValidationError.exit_code == 1
+    assert "train" in err_base.getvalue()
+    assert transcriber.calls == []
+
+
+def test_e2e_cli_eval_rejects_symlink_or_junction_model_path(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("一\n二\n", encoding="utf-8")
+    project_dir = tmp_path / "proj"
+
+    clock = FakeClock()
+    audio_device = FakeAudioDevice([_pcm(1.0), _pcm(1.0)])
+    assert (
+        run_cli(
+            ["init", str(project_dir), "--script", str(script_file)],
+            clock=clock,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        == 0
+    )
+    assert (
+        run_cli(
+            ["record", str(project_dir)],
+            clock=clock,
+            audio_device=audio_device,
+            inp=io.StringIO("\n\n\n\n\n\n"),
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        == 0
+    )
+
+    outside_model = tmp_path / "outside_model"
+    outside_model.mkdir()
+    proj_linked_model = project_dir / "linked_model"
+    abs_linked_model = tmp_path / "abs_linked_model"
+    _create_dir_link(proj_linked_model, outside_model)
+    _create_dir_link(abs_linked_model, outside_model)
+
+    transcriber = FakeTranscriberBackend({"linked_model": ["二"], "abs_linked_model": ["二"]})
+
+    for model_arg in ("linked_model", str(abs_linked_model)):
+        err = io.StringIO()
+        rc = run_cli(
+            ["eval", str(project_dir), "--model", model_arg],
+            clock=clock,
+            transcriber_backend=transcriber,
+            out=io.StringIO(),
+            err=err,
+        )
+        assert rc == SecurityBoundaryError.exit_code == 3, (
+            f"Expected exit code 3 for {model_arg}: {err.getvalue()}"
+        )
+    assert transcriber.calls == []
