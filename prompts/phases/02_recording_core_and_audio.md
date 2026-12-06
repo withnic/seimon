@@ -11,7 +11,8 @@
 
 ## 2. 前フェーズからの引き継ぎ
 * Phase 1 で `pyproject.toml`, `uv.lock`, `tests/test_architecture.py`, `src/seimon/shared/*`, `src/seimon/features/script/*`, `src/seimon/cli/` が構築済み。
-* `project.json`（`version: 1`）から `Project` / `Utterance` を読み書きできる。
+* `project.json`（`version: 1`）から `Project` / `Utterance` を読み書きでき、`ScriptRepository.save_project` が用意済み。
+* `project_from_dict` は `audio_spec` が標準仕様（`16000` Hz / `1` ch / `2` bytes）と一致するかを厳密検証する前提。
 
 ## 3. 今回の実装タスク
 

@@ -9,16 +9,16 @@
 ---
 
 ## 1. 基盤・アーキテクチャ検査
-- [ ] `pyproject.toml`（独立 uv パッケージ `seimon`、`reifu-verify` グループ、`train` / `slow` extra、`slow` pytest マーカー）と `uv.lock` が整備されている
-- [ ] `uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify python -m seimon --help` が正常終了する
-- [ ] `tests/test_architecture.py` が `04_architecture_rules.md` §5 D および `03_architecture.md` §2 の依存方向違反（Core からの `shared.path_guard` / `shared.manifest_io` 直接 import 禁止を含む）を AST で検出し、パスしている
-- [ ] 共通基盤（`shared/errors.py`, `shared/path_guard.py`, `shared/clock.py`, `shared/manifest_io.py`）が整備され、全出力ファイルが UTF-8（BOM なし）・LF 統一である
+- [x] `pyproject.toml`（独立 uv パッケージ `seimon`、`reifu-verify` グループ、`train` / `slow` extra、`slow` pytest マーカー）と `uv.lock` が整備されている
+- [x] `uv run --project . --no-env-file --locked --isolated --no-default-groups --group reifu-verify python -m seimon --help` が正常終了する
+- [x] `tests/test_architecture.py` が `04_architecture_rules.md` §5 D および `03_architecture.md` §2 の依存方向違反（Core からの `shared.path_guard` / `shared.manifest_io` 直接 import 禁止を含む）を AST で検出し、パスしている
+- [x] 共通基盤（`shared/errors.py`, `shared/path_guard.py`, `shared/clock.py`, `shared/manifest_io.py`）が整備され、全出力ファイルが UTF-8（BOM なし）・LF 統一である
 
 ## 2. 台本取り込み・プロジェクト管理（`features/script`）
-- [ ] `.txt`（空行・`#` コメント行スキップ）、`.csv`（`text`/`transcription` 列）、`.jsonl`（`text`/`transcription` キー）を読み込み、連番 ID（`001`, `002`, ...）付きで `project.json` を生成できる
-- [ ] 制御文字除去・長さ検証（1〜500 文字）・空台本拒否が動作する
-- [ ] CLI コマンド `init` / `status` でプロジェクト作成および録音進捗（総数・録音済み・未録音・スキップ数）を確認できる
-- [ ] 既存 `project.json` への誤上書き、`project.json` 破損・不正バージョン、非 UTF-8・10MB 超・必須列欠落の台本が適切なエラー（終了コード `1` / `3`）で拒否される
+- [x] `.txt`（空行・`#` コメント行スキップ）、`.csv`（`text`/`transcription` 列）、`.jsonl`（`text`/`transcription` キー）を読み込み、連番 ID（`001`, `002`, ...）付きで `project.json` を生成できる
+- [x] 制御文字除去・長さ検証（1〜500 文字）・空台本拒否が動作する
+- [x] CLI コマンド `init` / `status` でプロジェクト作成および録音進捗（総数・録音済み・未録音・スキップ数）を確認できる
+- [x] 既存 `project.json` への誤上書き、`project.json` 破損・不正バージョン、非 UTF-8・10MB 超・必須列欠落の台本が適切なエラー（終了コード `1` / `3`）で拒否される
 
 ## 3. WAV 録音・再生・個別録り直し（`features/recording`）
 - [ ] 16kHz / モノラル / 16-bit signed PCM WAV 仕様で録音・保存でき、0.2 秒未満または 30.0 秒超の音声や不正 WAV ヘッダをバリデーションで拒否できる

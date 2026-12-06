@@ -2,10 +2,14 @@
 
 import csv
 import json
+import math
+import re
 import unicodedata
 from typing import Any
 
 from seimon.features.script.model import (
+    MAX_LANGUAGE_LENGTH,
+    MAX_PROJECT_NAME_LENGTH,
     MAX_UTTERANCE_LENGTH,
     MIN_UTTERANCE_LENGTH,
     PROJECT_SCHEMA_VERSION,
@@ -19,6 +23,65 @@ from seimon.shared.clock import Clock
 from seimon.shared.errors import ValidationError
 
 _SUPPORTED_EXTENSIONS = frozenset({".txt", ".csv", ".jsonl"})
+
+
+_DISALLOWED_NAME_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
+_UTTERANCE_ID_RE = re.compile(r"[0-9]{3,}")
+_LANGUAGE_RE = re.compile(r"[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{1,8})?")
+
+
+def validate_utterance_id(raw: str) -> str:
+    """Validate that utterance id consists of at least 3 ASCII digits."""
+    if not isinstance(raw, str) or _UTTERANCE_ID_RE.fullmatch(raw) is None:
+        raise ValidationError(f"Invalid utterance ID: {raw!r} (expected 3 or more ASCII digits)")
+    return raw
+
+
+def validate_language(raw: str) -> str:
+    """Validate and trim language code, rejecting control chars and invalid formats."""
+    if not isinstance(raw, str):
+        raise ValidationError("Language must be a string")
+
+    for ch in raw:
+        if ch == "\ufeff" or unicodedata.category(ch) in _DISALLOWED_NAME_CATEGORIES:
+            raise ValidationError("Language must not contain control characters")
+
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValidationError("Language must not be empty")
+    if len(cleaned) > MAX_LANGUAGE_LENGTH:
+        raise ValidationError(
+            f"Language exceeds maximum length ({len(cleaned)} > {MAX_LANGUAGE_LENGTH})"
+        )
+    if _LANGUAGE_RE.fullmatch(cleaned) is None:
+        raise ValidationError(
+            f"Invalid language code: {cleaned!r} (expected e.g. 'ja', 'en', 'zh-CN')"
+        )
+    return cleaned
+
+
+def validate_project_name(raw: str) -> str:
+    """Validate and trim project_name, rejecting control chars and oversized values."""
+    if not isinstance(raw, str):
+        raise ValidationError("Project name must be a string")
+
+    for ch in raw:
+        if ch == "\ufeff" or unicodedata.category(ch) in _DISALLOWED_NAME_CATEGORIES:
+            raise ValidationError("Project name must not contain control characters")
+
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValidationError("Project name must not be empty")
+    if len(cleaned) > MAX_PROJECT_NAME_LENGTH:
+        raise ValidationError(
+            f"Project name exceeds maximum length ({len(cleaned)} > {MAX_PROJECT_NAME_LENGTH})"
+        )
+    return cleaned
+
+
+def _split_lines(content: str) -> list[str]:
+    """Split text strictly on LF/CRLF/CR without splitting on U+2028 or other Unicode separators."""
+    return content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
 def normalize_utterance_text(raw: str) -> str:
@@ -60,7 +123,7 @@ def parse_script(content: str, ext: str) -> list[str]:
 
 def _parse_txt(content: str) -> list[str]:
     texts: list[str] = []
-    for raw_line in content.splitlines():
+    for raw_line in _split_lines(content):
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -69,9 +132,15 @@ def _parse_txt(content: str) -> list[str]:
 
 
 def _parse_csv(content: str) -> list[str]:
-    lines = content.splitlines(keepends=True)
-    reader = csv.DictReader(lines)
-    fieldnames = reader.fieldnames or []
+    lines = _split_lines(content)
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    reader = csv.DictReader([line + "\n" for line in lines])
+    try:
+        fieldnames = reader.fieldnames or []
+    except csv.Error as exc:
+        raise ValidationError(f"Invalid CSV header at line 1: {exc}") from exc
+
     if "text" in fieldnames:
         column = "text"
     elif "transcription" in fieldnames:
@@ -80,23 +149,35 @@ def _parse_csv(content: str) -> list[str]:
         raise ValidationError("CSV script must contain a 'text' or 'transcription' column")
 
     texts: list[str] = []
-    for row_index, row in enumerate(reader, start=2):
+    row_index = 2
+    while True:
+        try:
+            row = next(reader)
+        except StopIteration:
+            break
+        except csv.Error as exc:
+            raise ValidationError(f"Invalid CSV at line {row_index}: {exc}") from exc
         value = row.get(column)
         if value is None:
             raise ValidationError(f"Missing '{column}' value at CSV line {row_index}")
         texts.append(normalize_utterance_text(value))
+        row_index += 1
     return texts
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValidationError(f"Non-standard JSON constant is not allowed: {token}")
 
 
 def _parse_jsonl(content: str) -> list[str]:
     texts: list[str] = []
-    for line_no, raw_line in enumerate(content.splitlines(), start=1):
+    for line_no, raw_line in enumerate(_split_lines(content), start=1):
         stripped = raw_line.strip()
         if not stripped:
             continue
         try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError as exc:
+            obj = json.loads(stripped, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError) as exc:
             raise ValidationError(f"Invalid JSONL at line {line_no}: {exc}") from exc
         if not isinstance(obj, dict):
             raise ValidationError(f"JSONL line {line_no} must be a JSON object")
@@ -132,12 +213,8 @@ def create_project(
     clock: Clock,
 ) -> Project:
     """Create a new Project entity from parsed utterance texts."""
-    clean_name = project_name.strip()
-    if not clean_name:
-        raise ValidationError("Project name must not be empty")
-    clean_lang = language.strip()
-    if not clean_lang:
-        raise ValidationError("Language must not be empty")
+    clean_name = validate_project_name(project_name)
+    clean_lang = validate_language(language)
 
     now = clock.now_iso()
     utterances = assign_utterance_ids(texts)
@@ -231,8 +308,8 @@ def project_from_dict(data: dict[str, Any]) -> Project:
             f"Unsupported project manifest version: {version!r} (expected {PROJECT_SCHEMA_VERSION})"
         )
 
-    project_name = _require_non_empty_str(data, "project_name")
-    language = _require_non_empty_str(data, "language")
+    project_name = validate_project_name(_require_non_empty_str(data, "project_name"))
+    language = validate_language(_require_non_empty_str(data, "language"))
     created_at = _require_non_empty_str(data, "created_at")
     updated_at = _require_non_empty_str(data, "updated_at")
 
@@ -244,6 +321,15 @@ def project_from_dict(data: dict[str, Any]) -> Project:
         channels=_require_positive_int(raw_audio_spec, "channels"),
         sample_width_bytes=_require_positive_int(raw_audio_spec, "sample_width_bytes"),
     )
+    expected_spec = AudioSpec()
+    if audio_spec != expected_spec:
+        raise ValidationError(
+            "Unsupported audio_spec "
+            f"(expected {expected_spec.sample_rate}Hz/"
+            f"{expected_spec.channels}ch/{expected_spec.sample_width_bytes}B, "
+            f"got {audio_spec.sample_rate}Hz/"
+            f"{audio_spec.channels}ch/{audio_spec.sample_width_bytes}B)"
+        )
 
     raw_utterances = data.get("utterances")
     if not isinstance(raw_utterances, list):
@@ -255,7 +341,7 @@ def project_from_dict(data: dict[str, Any]) -> Project:
         if not isinstance(item, dict):
             raise ValidationError(f"Utterance entry at index {idx} must be an object")
 
-        utterance_id = _require_non_empty_str(item, "id")
+        utterance_id = validate_utterance_id(_require_non_empty_str(item, "id"))
         if utterance_id in seen_ids:
             raise ValidationError(f"Duplicate utterance ID: '{utterance_id}'")
         seen_ids.add(utterance_id)
@@ -286,10 +372,12 @@ def project_from_dict(data: dict[str, Any]) -> Project:
             if (
                 isinstance(duration_sec, bool)
                 or not isinstance(duration_sec, int | float)
+                or not math.isfinite(duration_sec)
                 or duration_sec < 0
             ):
                 raise ValidationError(
-                    f"Utterance '{utterance_id}' duration_sec must be null or non-negative number"
+                    f"Utterance '{utterance_id}' duration_sec must be null or "
+                    "non-negative finite number"
                 )
             duration_sec = float(duration_sec)
 
@@ -305,6 +393,21 @@ def project_from_dict(data: dict[str, Any]) -> Project:
         if isinstance(retake_count, bool) or not isinstance(retake_count, int) or retake_count < 0:
             raise ValidationError(
                 f"Utterance '{utterance_id}' retake_count must be a non-negative integer"
+            )
+
+        if status == UtteranceStatus.RECORDED and (
+            audio_relpath is None or duration_sec is None or recorded_at is None
+        ):
+            raise ValidationError(
+                f"Utterance '{utterance_id}' with status 'recorded' must specify "
+                "audio_relpath, duration_sec, and recorded_at"
+            )
+        if status == UtteranceStatus.PENDING and (
+            audio_relpath is not None or duration_sec is not None or recorded_at is not None
+        ):
+            raise ValidationError(
+                f"Utterance '{utterance_id}' with status 'pending' must have null "
+                "audio_relpath, duration_sec, and recorded_at"
             )
 
         utterances.append(

@@ -1,5 +1,7 @@
 """Security boundary tests for seimon.shared.path_guard."""
 
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -70,6 +72,33 @@ def test_resolve_within_root_rejects_symlink_escape_via_resolve(
 
     with pytest.raises(SecurityBoundaryError):
         resolve_within_root(root_resolved, "audio/escape.wav")
+
+
+def test_resolve_within_root_rejects_real_link_escape(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    audio_dir = root / "audio"
+    outside = tmp_path / "outside"
+    audio_dir.mkdir(parents=True)
+    outside.mkdir()
+    link_path = audio_dir / "escape"
+
+    try:
+        try:
+            os.symlink(outside, link_path, target_is_directory=True)
+        except OSError:
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_path), str(outside)],
+                check=True,
+                capture_output=True,
+            )
+
+        with pytest.raises(SecurityBoundaryError):
+            resolve_within_root(root, "audio/escape/x.wav")
+    finally:
+        if link_path.is_symlink():
+            link_path.unlink()
+        elif link_path.exists():
+            link_path.rmdir()
 
 
 def test_ensure_within_root_rejects_outside_and_traversal(tmp_path: Path) -> None:
