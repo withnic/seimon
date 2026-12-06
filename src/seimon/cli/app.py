@@ -5,6 +5,19 @@ import sys
 from pathlib import Path
 from typing import TextIO
 
+from seimon.features.recording.repository import (
+    AudioDevice,
+    SoundDeviceAudioDevice,
+    WavRepository,
+)
+from seimon.features.recording.service import (
+    commit_recording,
+    discard_recording,
+    expected_audio_relpath,
+    mark_skipped,
+    resolve_session_utterances,
+    validate_audio_buffer,
+)
 from seimon.features.script.repository import ScriptRepository
 from seimon.features.script.service import create_project, parse_script, summarize_project
 from seimon.shared.clock import Clock, SystemClock
@@ -45,6 +58,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show recording progress for an existing project",
     )
     status_parser.add_argument("project_dir", help="Existing project directory")
+
+    record_parser = subparsers.add_parser(
+        "record",
+        help="Interactively record, play back, or retake utterances",
+    )
+    record_parser.add_argument("project_dir", help="Existing project directory")
+    record_parser.add_argument(
+        "--id",
+        dest="target_id",
+        default=None,
+        help="Record or retake only the specified utterance ID",
+    )
+    record_parser.add_argument(
+        "--from",
+        dest="from_id",
+        default=None,
+        help="Start or resume the recording session from the specified utterance ID",
+    )
 
     return parser
 
@@ -87,17 +118,148 @@ def _handle_status(args: argparse.Namespace, out: TextIO) -> int:
     return 0
 
 
+def _prompt_line(inp: TextIO, out: TextIO, prompt: str) -> str | None:
+    out.write(prompt)
+    out.flush()
+    line = inp.readline()
+    if line == "":
+        return None
+    return line.rstrip("\r\n").strip().lower()
+
+
+def _handle_record(
+    args: argparse.Namespace,
+    clock: Clock,
+    audio_device: AudioDevice,
+    inp: TextIO,
+    out: TextIO,
+) -> int:
+    project_dir = Path(args.project_dir)
+    script_repo = ScriptRepository()
+    wav_repo = WavRepository()
+
+    project = script_repo.load_project(project_dir)
+    targets = resolve_session_utterances(
+        project,
+        target_id=args.target_id,
+        from_id=args.from_id,
+    )
+    if not targets:
+        out.write("No utterances to record.\n")
+        return 0
+
+    for utterance in targets:
+        while True:
+            out.write(
+                f"[{utterance.id}] ({utterance.status.value}, "
+                f"retakes={utterance.retake_count}) {utterance.text}\n"
+            )
+            choice = _prompt_line(
+                inp,
+                out,
+                "Action [Enter/r=record, p=play existing, s=skip, d=discard, q=quit]: ",
+            )
+            if choice is None or choice == "q":
+                out.write("Recording session paused.\n")
+                return 0
+            if choice == "p":
+                if utterance.audio_relpath is None:
+                    out.write(f"No existing recording for [{utterance.id}].\n")
+                    continue
+                existing_buf, _ = wav_repo.read_wav(
+                    project_dir,
+                    utterance.audio_relpath,
+                    expected_spec=project.audio_spec,
+                )
+                audio_device.play(existing_buf)
+                continue
+            if choice == "s":
+                mark_skipped(project, utterance.id, clock)
+                script_repo.save_project(project_dir, project)
+                out.write(f"Skipped [{utterance.id}].\n")
+                break
+            if choice == "d":
+                if utterance.audio_relpath is not None:
+                    wav_repo.delete_wav(project_dir, utterance.audio_relpath)
+                discard_recording(project, utterance.id, clock)
+                script_repo.save_project(project_dir, project)
+                out.write(f"Discarded recording for [{utterance.id}].\n")
+                continue
+            if choice not in {"", "r"}:
+                out.write(f"Unknown command: {choice!r}\n")
+                continue
+
+            audio_device.start_recording(project.audio_spec)
+            stop_line = _prompt_line(inp, out, "Recording... Press Enter to stop: ")
+            buffer = audio_device.stop_recording()
+            if stop_line is None:
+                out.write("Recording session paused.\n")
+                return 0
+
+            metadata = validate_audio_buffer(buffer, expected_spec=project.audio_spec)
+            out.write(f"Captured {metadata.duration_sec:.2f}s for [{utterance.id}].\n")
+
+            saved_or_skipped = False
+            while True:
+                review = _prompt_line(
+                    inp,
+                    out,
+                    "Review [Enter/n=save & next, p=play, r=retake, s=skip, q=quit]: ",
+                )
+                if review is None or review == "q":
+                    out.write("Recording session paused.\n")
+                    return 0
+                if review == "p":
+                    audio_device.play(buffer)
+                    continue
+                if review in {"", "n"}:
+                    relpath = expected_audio_relpath(utterance.id)
+                    wav_repo.write_wav_atomic(
+                        project_dir,
+                        relpath,
+                        buffer,
+                        expected_spec=project.audio_spec,
+                    )
+                    outcome = commit_recording(project, utterance.id, metadata, clock)
+                    script_repo.save_project(project_dir, project)
+                    out.write(
+                        f"Saved [{utterance.id}] -> {outcome.audio_relpath} "
+                        f"(retakes={outcome.retake_count}).\n"
+                    )
+                    saved_or_skipped = True
+                    break
+                if review == "r":
+                    break
+                if review == "s":
+                    mark_skipped(project, utterance.id, clock)
+                    script_repo.save_project(project_dir, project)
+                    out.write(f"Skipped [{utterance.id}].\n")
+                    saved_or_skipped = True
+                    break
+                out.write(f"Unknown command: {review!r}\n")
+
+            if saved_or_skipped:
+                break
+
+    out.write("Recording session complete.\n")
+    return 0
+
+
 def run_cli(
     argv: list[str] | None = None,
     *,
     clock: Clock | None = None,
+    audio_device: AudioDevice | None = None,
+    inp: TextIO | None = None,
     out: TextIO | None = None,
     err: TextIO | None = None,
 ) -> int:
     """Parse CLI arguments, execute the selected command, and return an exit code."""
+    stdin = inp if inp is not None else sys.stdin
     stdout = out if out is not None else sys.stdout
     stderr = err if err is not None else sys.stderr
     active_clock = clock if clock is not None else SystemClock()
+    active_audio = audio_device if audio_device is not None else SoundDeviceAudioDevice()
 
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -111,6 +273,8 @@ def run_cli(
             return _handle_init(args, active_clock, stdout)
         if args.command == "status":
             return _handle_status(args, stdout)
+        if args.command == "record":
+            return _handle_record(args, active_clock, active_audio, stdin, stdout)
         parser.print_help(file=stdout)
         return 0
     except SeimonError as exc:

@@ -1,0 +1,296 @@
+"""Infra layer for sounddevice capture/playback and atomic PCM WAV storage."""
+
+import os
+import tempfile
+import threading
+import wave
+from pathlib import Path
+from typing import Any, Protocol
+
+from seimon.features.recording.model import AudioBuffer, WavMetadata
+from seimon.features.recording.service import validate_audio_buffer, validate_wav_metadata
+from seimon.features.script.model import AudioSpec
+from seimon.shared.errors import (
+    AudioDeviceError,
+    SecurityBoundaryError,
+    SeimonError,
+    ValidationError,
+)
+from seimon.shared.path_guard import reject_nul_bytes, resolve_within_root
+
+
+class AudioDevice(Protocol):
+    """Protocol abstracting audio recording and playback hardware."""
+
+    def check_device(self) -> None:
+        """Verify that audio input/output devices are accessible."""
+        ...
+
+    def start_recording(self, audio_spec: AudioSpec) -> None:
+        """Start capturing audio matching audio_spec."""
+        ...
+
+    def stop_recording(self) -> AudioBuffer:
+        """Stop capturing and return the recorded PCM AudioBuffer."""
+        ...
+
+    def play(self, buffer: AudioBuffer) -> None:
+        """Play the given PCM AudioBuffer synchronously."""
+        ...
+
+
+def _import_audio_libs() -> tuple[Any, Any]:
+    """Lazily import sounddevice and numpy so missing PortAudio does not crash at import time."""
+    try:
+        import numpy as np
+        import sounddevice as sd
+    except (ImportError, OSError) as exc:
+        raise AudioDeviceError(f"Audio backend unavailable: {exc}") from exc
+    return sd, np
+
+
+class SoundDeviceAudioDevice:
+    """Real audio device implementation backed by sounddevice and numpy."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stream: Any | None = None
+        self._chunks: list[bytes] = []
+        self._active_spec: AudioSpec | None = None
+
+    def check_device(self) -> None:
+        """Check that PortAudio is available and at least one device is present."""
+        sd, _ = _import_audio_libs()
+        try:
+            devices = sd.query_devices()
+        except Exception as exc:
+            raise AudioDeviceError(f"Failed to query audio devices: {exc}") from exc
+        if not devices:
+            raise AudioDeviceError("No audio devices detected")
+
+    def start_recording(self, audio_spec: AudioSpec) -> None:
+        """Open and start a sounddevice InputStream for int16 PCM capture."""
+        sd, _ = _import_audio_libs()
+        with self._lock:
+            if self._stream is not None:
+                raise AudioDeviceError("Recording is already in progress")
+            self._chunks = []
+            self._active_spec = audio_spec
+
+            def _callback(indata: Any, _frames: int, _time_info: Any, _status: Any) -> None:
+                self._chunks.append(bytes(indata))
+
+            try:
+                stream = sd.InputStream(
+                    samplerate=audio_spec.sample_rate,
+                    channels=audio_spec.channels,
+                    dtype="int16",
+                    callback=_callback,
+                )
+                stream.start()
+            except Exception as exc:
+                self._stream = None
+                self._chunks = []
+                self._active_spec = None
+                raise AudioDeviceError(f"Failed to start audio recording: {exc}") from exc
+
+            self._stream = stream
+
+    def stop_recording(self) -> AudioBuffer:
+        """Stop the active InputStream and return captured PCM bytes."""
+        with self._lock:
+            stream = self._stream
+            spec = self._active_spec
+            if stream is None or spec is None:
+                raise AudioDeviceError("No active recording to stop")
+
+            try:
+                stream.stop()
+                stream.close()
+            except Exception as exc:
+                raise AudioDeviceError(f"Failed to stop audio recording: {exc}") from exc
+            finally:
+                pcm_bytes = b"".join(self._chunks)
+                self._stream = None
+                self._chunks = []
+                self._active_spec = None
+
+        return AudioBuffer(
+            pcm_bytes=pcm_bytes,
+            sample_rate=spec.sample_rate,
+            channels=spec.channels,
+            sample_width_bytes=spec.sample_width_bytes,
+        )
+
+    def play(self, buffer: AudioBuffer) -> None:
+        """Play a validated 16-bit PCM AudioBuffer through the default output device."""
+        sd, np = _import_audio_libs()
+        try:
+            samples = np.frombuffer(buffer.pcm_bytes, dtype="<i2")
+            if buffer.channels > 1:
+                samples = samples.reshape(-1, buffer.channels)
+            sd.play(samples, samplerate=buffer.sample_rate)
+            sd.wait()
+        except Exception as exc:
+            raise AudioDeviceError(f"Failed to play audio: {exc}") from exc
+
+
+def _cleanup_tmp(tmp_path: Path | None) -> None:
+    if tmp_path is not None:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+
+
+class WavRepository:
+    """Handles path-guarded atomic WAV file persistence and validation."""
+
+    def _resolve_audio_path(self, project_dir: Path, audio_relpath: str) -> Path:
+        reject_nul_bytes(project_dir)
+        reject_nul_bytes(audio_relpath)
+
+        try:
+            audio_root = resolve_within_root(project_dir, "audio")
+            target = resolve_within_root(project_dir, audio_relpath)
+        except SeimonError:
+            raise
+        except OSError as exc:
+            raise ValidationError(
+                f"Cannot access audio path '{audio_relpath}' in '{project_dir}': {exc}"
+            ) from exc
+
+        if not target.is_relative_to(audio_root) or target == audio_root:
+            raise SecurityBoundaryError(
+                f"Audio file path must reside under 'audio/': {audio_relpath}"
+            )
+        return target
+
+    def write_wav_atomic(
+        self,
+        project_dir: Path,
+        audio_relpath: str,
+        buffer: AudioBuffer,
+        expected_spec: AudioSpec | None = None,
+    ) -> WavMetadata:
+        """Validate PCM buffer and atomically write a WAV file inside project_dir/audio/."""
+        metadata = validate_audio_buffer(buffer, expected_spec=expected_spec)
+        target = self._resolve_audio_path(project_dir, audio_relpath)
+
+        tmp_path: Path | None = None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                with wave.open(tmp_file, "wb") as wf:
+                    wf.setnchannels(buffer.channels)
+                    wf.setsampwidth(buffer.sample_width_bytes)
+                    wf.setframerate(buffer.sample_rate)
+                    wf.writeframes(buffer.pcm_bytes)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+
+            os.replace(tmp_path, target)
+        except SeimonError:
+            _cleanup_tmp(tmp_path)
+            raise
+        except (OSError, wave.Error) as exc:
+            _cleanup_tmp(tmp_path)
+            raise ValidationError(f"Failed to write WAV file '{target}': {exc}") from exc
+        except BaseException:
+            _cleanup_tmp(tmp_path)
+            raise
+
+        return metadata
+
+    def read_wav_metadata(
+        self,
+        project_dir: Path,
+        audio_relpath: str,
+        expected_spec: AudioSpec | None = None,
+    ) -> WavMetadata:
+        """Read and validate WAV header metadata without loading full PCM frames."""
+        target = self._resolve_audio_path(project_dir, audio_relpath)
+        try:
+            exists_as_file = target.exists() and target.is_file()
+        except OSError as exc:
+            raise ValidationError(f"Cannot inspect WAV file '{target}': {exc}") from exc
+
+        if not exists_as_file:
+            raise ValidationError(f"WAV file does not exist: {target}")
+
+        try:
+            with wave.open(str(target), "rb") as wf:
+                if wf.getcomptype() != "NONE":
+                    raise ValidationError(
+                        f"Unsupported compressed WAV format '{wf.getcomptype()}' in '{target}'"
+                    )
+                sample_rate = wf.getframerate()
+                channels = wf.getnchannels()
+                sample_width_bytes = wf.getsampwidth()
+                frame_count = wf.getnframes()
+        except SeimonError:
+            raise
+        except (OSError, wave.Error, EOFError) as exc:
+            raise ValidationError(f"Invalid WAV file '{target}': {exc}") from exc
+
+        duration_sec = round(frame_count / sample_rate, 6) if sample_rate > 0 else 0.0
+        metadata = WavMetadata(
+            sample_rate=sample_rate,
+            channels=channels,
+            sample_width_bytes=sample_width_bytes,
+            frame_count=frame_count,
+            duration_sec=duration_sec,
+        )
+        return validate_wav_metadata(metadata, expected_spec=expected_spec)
+
+    def read_wav(
+        self,
+        project_dir: Path,
+        audio_relpath: str,
+        expected_spec: AudioSpec | None = None,
+    ) -> tuple[AudioBuffer, WavMetadata]:
+        """Validate WAV header first, then load PCM frames and re-validate buffer."""
+        metadata = self.read_wav_metadata(
+            project_dir,
+            audio_relpath,
+            expected_spec=expected_spec,
+        )
+        target = self._resolve_audio_path(project_dir, audio_relpath)
+
+        try:
+            with wave.open(str(target), "rb") as wf:
+                pcm_bytes = wf.readframes(metadata.frame_count)
+        except (OSError, wave.Error, EOFError) as exc:
+            raise ValidationError(f"Failed to read PCM frames from '{target}': {exc}") from exc
+
+        buffer = AudioBuffer(
+            pcm_bytes=pcm_bytes,
+            sample_rate=metadata.sample_rate,
+            channels=metadata.channels,
+            sample_width_bytes=metadata.sample_width_bytes,
+        )
+        validated_meta = validate_audio_buffer(buffer, expected_spec=expected_spec)
+        return buffer, validated_meta
+
+    def delete_wav(self, project_dir: Path, audio_relpath: str) -> bool:
+        """Delete a WAV file inside project_dir/audio/ if it exists."""
+        target = self._resolve_audio_path(project_dir, audio_relpath)
+        try:
+            if target.exists():
+                if not target.is_file():
+                    raise ValidationError(f"Audio path is not a file: {target}")
+                target.unlink()
+                return True
+            return False
+        except SeimonError:
+            raise
+        except OSError as exc:
+            raise ValidationError(f"Failed to delete WAV file '{target}': {exc}") from exc

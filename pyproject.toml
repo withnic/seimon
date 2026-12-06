@@ -4,7 +4,10 @@ version = "0.1.0"
 description = "Whisper LoRA voice dataset recorder and trainer"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "numpy>=2.4.6",
+    "sounddevice>=0.5.6",
+]
 
 [project.scripts]
 seimon = "seimon.__main__:main"

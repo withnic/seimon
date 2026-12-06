@@ -21,10 +21,10 @@
 - [x] 既存 `project.json` への誤上書き、`project.json` 破損・不正バージョン、非 UTF-8・10MB 超・必須列欠落の台本が適切なエラー（終了コード `1` / `3`）で拒否される
 
 ## 3. WAV 録音・再生・個別録り直し（`features/recording`）
-- [ ] 16kHz / モノラル / 16-bit signed PCM WAV 仕様で録音・保存でき、0.2 秒未満または 30.0 秒超の音声や不正 WAV ヘッダをバリデーションで拒否できる
-- [ ] 選択した発話 ID（例: `003`）だけを指定して個別に録り直し（`retake_count += 1`）できる
-- [ ] 録り直し時は一時ファイルへ書き込んでから原子的置換を行い、録音キャンセル・デバイスエラー時に既存の良質 WAV を破壊しない
-- [ ] 録音済み音声の再生確認、スキップ設定、中断後の途中再開ができる
+- [x] 16kHz / モノラル / 16-bit signed PCM WAV 仕様で録音・保存でき、0.2 秒未満または 30.0 秒超の音声や不正 WAV ヘッダをバリデーションで拒否できる
+- [x] 選択した発話 ID（例: `003`）だけを指定して個別に録り直し（`retake_count += 1`）できる
+- [x] 録り直し時は一時ファイルへ書き込んでから原子的置換を行い、録音キャンセル・デバイスエラー時に既存の良質 WAV を破壊しない
+- [x] 録音済み音声の再生確認、スキップ設定、中断後の途中再開ができる
 
 ## 4. `whisper_lora/` エクスポート・Colab 連携（`features/export`）
 - [ ] 指定出力先配下に `whisper_lora/dataset/metadata.csv`, `whisper_lora/dataset/audio/<id>.wav`, `whisper_lora/train_config.json`, `whisper_lora/train_colab.ipynb` を生成できる
