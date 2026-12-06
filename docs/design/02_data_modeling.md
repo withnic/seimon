@@ -90,7 +90,9 @@ whisper_lora/
   * ヘッダ: `file_name,transcription,split`（UTF-8・LF・最小限クオート）。
   * `file_name` は Hugging Face `datasets.load_dataset("audiofolder", data_dir="dataset")` がそのまま解決できるよう、`metadata.csv` からの POSIX 相対パス（例: `audio/001.wav`）を使用する（OS が Windows でも `/` 区切り固定）。なお、`audiofolder` ローダーは `metadata.csv` の `split` 列で自動分割せず全件を `"train"` split として読み込むため、学習・評価コード側で `split` 列によるフィルタ（`train` / `validation`）を行う。
   * `split` は `train` または `validation`（`eval_ratio` と固定シードにより決定論的に割り当て）。
-* **`train_config.json`** スキーマ例:
+* **`train_config.json`**:
+  * `language` は Whisper の `WhisperProcessor` に渡すため、プロジェクトの `language`（例: `ja-JP`）の `[-_]` より前の部分を小文字にして出力する（例: `ja`）。
+  * スキーマ例:
 
 ```json
 {
@@ -125,7 +127,7 @@ whisper_lora/
 
 * **`train_colab.ipynb`**:
   * `nbformat: 4`, `nbformat_minor: 5` の有効な Jupyter Notebook JSON。
-  * セル構成: (1) 概要 Markdown、(2) Google Drive マウント＆パス確認（`/content/drive/MyDrive/whisper_lora`）、(3) 依存パッケージインストール（`transformers`, `peft`, `datasets`, `accelerate`, `soundfile`, `librosa`, `jiwer` 等）、(4) `train_config.json` と `dataset/metadata.csv` 読み込み（`audiofolder` 互換 + `split` 列フィルタ）、(5) Whisper LoRA 学習ループ（VRAM に応じて `bf16`/`fp16` 自動判定）、(6) アダプタ保存およびマージ済みモデルの `outputs/merged_model/` 保存＋簡易推論確認。
+  * セル構成: (1) 概要 Markdown、(2) Google Drive マウント＆パス確認（`/content/drive/MyDrive/whisper_lora`）、(3) 依存パッケージインストール（`transformers`, `peft`, `datasets`, `accelerate`, `soundfile`, `librosa`, `jiwer` 等）、(4) `train_config.json` と `dataset/metadata.csv` 読み込み（`audiofolder` 互換 + `split` 列フィルタ）、(5) Whisper LoRA 学習ループ（VRAM に応じて `bf16`/`fp16` 自動判定、`gradient_checkpointing_kwargs={"use_reentrant": False}` を指定）、(6) アダプタ保存およびマージ済みモデルの `outputs/merged_model/` 保存＋簡易推論確認。
   * `drive_root` 等の設定値はバリデーション後に `json.dumps()` 経由でコードセルへ安全に埋め込み、生文字列補間によるコードインジェクションを防止する。
 
 ### 2.4 `outputs/eval_report.json` スキーマ（`version: 1`）
@@ -210,7 +212,7 @@ whisper_lora/
 
 1. `Project` から `status == "recorded"` の発話のみを抽出し、元 WAV の実在・AudioSpec・境界内パスを再検証する。
 2. 固定シード `seed` と `eval_ratio` で決定論的に `train` / `validation` に分割する（両 split に最低 1 件保証）。
-3. 一時出力または直接出力先ディレクトリへ `dataset/audio/<id>.wav` をコピーし、`dataset/metadata.csv`、`train_config.json`、`train_colab.ipynb` を書き出す。再エクスポート時に既存 `<out_dir>/whisper_lora/` がある場合は、`path_guard` 境界内で `metadata.csv` / `train_config.json` / `train_colab.ipynb` を更新し、今回の出力対象外の古い `.wav` を `dataset/audio/` から除去して整合性を保つ。
+3. 出力先ディレクトリへ `dataset/audio/<id>.wav` を原子的に書き出し、続いて `dataset/metadata.csv`・`train_config.json`・`train_colab.ipynb` を原子的に書き出す。再エクスポート時に既存 `<out_dir>/whisper_lora/` がある場合は、これらすべての書き出し完了後に `path_guard` 境界内で今回の出力対象外の古い `.wav` を `dataset/audio/` から削除して整合性を保つ（途中で失敗した場合は古い `.wav` を削除しない）。
 4. ローカル学習（`training`）は `--dataset-dir` 省略時に `<project_dir>/outputs/dataset/` を既定として自動準備・利用し、`dataset/metadata.csv` と `train_config.json` を入力に LoRA 学習を行って `outputs/lora_adapter/` と `outputs/merged_model/` を出力する。
 5. 評価（`evaluation`）は `--dataset-dir` 省略時に `<project_dir>/outputs/dataset/`（未生成時は `project.json` からの決定論的分割）の `validation` 分割に対して推論し、`outputs/eval_report.json` に CER とサンプルごとの比較結果を保存する。
 

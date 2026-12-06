@@ -10,9 +10,11 @@ from pathlib import Path
 import pytest
 
 from seimon.cli.app import run_cli
-from seimon.features.recording.model import AudioBuffer
+from seimon.features.export.repository import _WAV_HEADER_OVERHEAD_BYTES
+from seimon.features.recording.model import MAX_RECORDING_DURATION_SEC, AudioBuffer, WavMetadata
 from seimon.features.recording.repository import WavRepository
 from seimon.features.script.model import AudioSpec
+from seimon.shared.errors import ValidationError
 
 
 class FakeClock:
@@ -336,3 +338,146 @@ def test_cli_export_rejects_invalid_options_with_exit_code_1(
     )
     assert code == 1
     assert "Error:" in err.getvalue()
+
+
+def test_cli_reexport_preserves_stale_wavs_when_metadata_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, clock = _init_and_record_three(tmp_path)
+    out_dir = tmp_path / "export_out"
+    assert run_cli(["export", str(project_dir), "--out", str(out_dir)], clock=clock) == 0
+
+    bundle = out_dir / "whisper_lora"
+    audio_dir = bundle / "dataset" / "audio"
+    csv_path = bundle / "dataset" / "metadata.csv"
+    stale_wav = audio_dir / "999.wav"
+    stale_wav.write_bytes(b"stale")
+    original_metadata = csv_path.read_bytes()
+
+    assert (
+        run_cli(
+            ["record", str(project_dir), "--id", "002"],
+            clock=clock,
+            audio_device=FakeAudioDevice([]),
+            inp=io.StringIO("d\nq\n"),
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        == 0
+    )
+
+    def _fail_metadata_write(_target: Path, _text: str) -> None:
+        raise ValidationError("simulated metadata write failure")
+
+    monkeypatch.setattr(
+        "seimon.features.export.repository._write_text_atomic",
+        _fail_metadata_write,
+    )
+
+    err = io.StringIO()
+    code = run_cli(
+        ["export", str(project_dir), "--out", str(out_dir)],
+        clock=clock,
+        out=io.StringIO(),
+        err=err,
+    )
+    assert code == 1
+    assert "simulated metadata write failure" in err.getvalue()
+    assert stale_wav.is_file()
+    assert (audio_dir / "002.wav").is_file()
+    assert csv_path.read_bytes() == original_metadata
+
+
+def test_cli_export_rejects_oversized_source_wav_on_fresh_and_reexport(tmp_path: Path) -> None:
+    max_bytes = int(MAX_RECORDING_DURATION_SEC * 16000 * 1 * 2) + _WAV_HEADER_OVERHEAD_BYTES
+
+    # Fresh export case: source WAV header is valid, but trailing junk exceeds max_bytes.
+    fresh_root = tmp_path / "fresh_case"
+    fresh_root.mkdir()
+    project_dir, clock = _init_and_record_three(fresh_root)
+    out_dir = fresh_root / "export_out"
+    wav_001 = project_dir / "audio" / "001.wav"
+    with wav_001.open("ab") as f:
+        f.write(b"\x00" * (max_bytes + 1))
+
+    err_fresh = io.StringIO()
+    code_fresh = run_cli(
+        ["export", str(project_dir), "--out", str(out_dir)],
+        clock=clock,
+        out=io.StringIO(),
+        err=err_fresh,
+    )
+    assert code_fresh == 1
+    assert "Error:" in err_fresh.getvalue()
+    assert "exceeds maximum allowed size" in err_fresh.getvalue()
+    assert not (out_dir / "whisper_lora" / "dataset" / "audio" / "001.wav").exists()
+
+    # Re-export case: existing metadata.csv must stay unchanged when oversized WAV fails.
+    reexport_root = tmp_path / "reexport_case"
+    reexport_root.mkdir()
+    re_project_dir, re_clock = _init_and_record_three(reexport_root)
+    re_out_dir = reexport_root / "export_out"
+    assert run_cli(["export", str(re_project_dir), "--out", str(re_out_dir)], clock=re_clock) == 0
+
+    csv_path = re_out_dir / "whisper_lora" / "dataset" / "metadata.csv"
+    original_metadata = csv_path.read_bytes()
+
+    wav_002 = re_project_dir / "audio" / "002.wav"
+    with wav_002.open("ab") as f:
+        f.write(b"\x00" * (max_bytes + 1))
+
+    err_re = io.StringIO()
+    code_re = run_cli(
+        ["export", str(re_project_dir), "--out", str(re_out_dir)],
+        clock=re_clock,
+        out=io.StringIO(),
+        err=err_re,
+    )
+    assert code_re == 1
+    assert "Error:" in err_re.getvalue()
+    assert "exceeds maximum allowed size" in err_re.getvalue()
+    assert csv_path.read_bytes() == original_metadata
+
+
+def test_cli_export_rejects_source_wav_swapped_after_initial_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, clock = _init_and_record_three(tmp_path)
+    out_dir = tmp_path / "export_out"
+    assert run_cli(["export", str(project_dir), "--out", str(out_dir)], clock=clock) == 0
+
+    bundle = out_dir / "whisper_lora"
+    audio_dir = bundle / "dataset" / "audio"
+    csv_path = bundle / "dataset" / "metadata.csv"
+    stale_wav = audio_dir / "999.wav"
+    stale_wav.write_bytes(b"stale")
+    original_metadata = csv_path.read_bytes()
+    original_002 = (audio_dir / "002.wav").read_bytes()
+
+    original_read = WavRepository.read_wav_metadata
+
+    def _swap_after_header_check(
+        self: WavRepository,
+        proj_dir: Path,
+        audio_relpath: str,
+        expected_spec: AudioSpec | None = None,
+    ) -> WavMetadata:
+        meta = original_read(self, proj_dir, audio_relpath, expected_spec=expected_spec)
+        if audio_relpath == "audio/002.wav":
+            (proj_dir / "audio" / "002.wav").write_bytes(b"CORRUPTED_AFTER_HEADER_CHECK")
+        return meta
+
+    monkeypatch.setattr(WavRepository, "read_wav_metadata", _swap_after_header_check)
+
+    err = io.StringIO()
+    code = run_cli(
+        ["export", str(project_dir), "--out", str(out_dir)],
+        clock=clock,
+        out=io.StringIO(),
+        err=err,
+    )
+    assert code == 1
+    assert "Error:" in err.getvalue()
+    assert csv_path.read_bytes() == original_metadata
+    assert stale_wav.is_file()
+    assert (audio_dir / "002.wav").read_bytes() == original_002

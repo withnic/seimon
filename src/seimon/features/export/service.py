@@ -127,6 +127,7 @@ def validate_export_options(options: ExportOptions) -> ExportOptions:
     """Validate and normalize ExportOptions."""
     base_model = validate_base_model(options.base_model)
     language = validate_language(options.language)
+    language = re.split(r"[-_]", language, maxsplit=1)[0].lower()
     drive_root = validate_drive_root(options.drive_root)
     eval_ratio = _validate_finite_float(
         options.eval_ratio,
@@ -298,6 +299,11 @@ def build_colab_notebook(options: ExportOptions) -> dict[str, Any]:
     drive_root_literal = json.dumps(validated.drive_root, ensure_ascii=False)
     base_model_literal = json.dumps(validated.base_model, ensure_ascii=False)
     language_literal = json.dumps(validated.language, ensure_ascii=False)
+    drive_display = (
+        validated.drive_root.removeprefix("/content/drive/")
+        if validated.drive_root.startswith("/content/drive/")
+        else validated.drive_root
+    )
 
     cells = [
         _markdown_cell(
@@ -313,7 +319,7 @@ def build_colab_notebook(options: ExportOptions) -> dict[str, Any]:
                 "## 事前準備",
                 (
                     "1. ローカルで出力された `whisper_lora/` フォルダを "
-                    "Google Drive の `MyDrive/whisper_lora` にアップロードしてください。"
+                    f"Google Drive の `{drive_display}` にアップロードしてください。"
                 ),
                 f"   - 設定済みパス: `{validated.drive_root}`",
                 f"   - ベースモデル: `{validated.base_model}` / 言語: `{validated.language}`",
@@ -467,6 +473,7 @@ def build_colab_notebook(options: ExportOptions) -> dict[str, Any]:
                 "    bf16=use_bf16,",
                 "    fp16=use_fp16,",
                 '    gradient_checkpointing=train_cfg["gradient_checkpointing"],',
+                '    gradient_checkpointing_kwargs={"use_reentrant": False},',
                 '    eval_strategy="epoch",',
                 '    save_strategy="epoch",',
                 "    logging_steps=10,",

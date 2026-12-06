@@ -10,6 +10,8 @@
 - WAV ファイルと `project.json` の更新順序 → 録音確定時は「WAV 原子的置換 → `project.json` 保存」、録音破棄時は「`project.json` で `pending` 確定 → WAV 削除」の順にし、`project.json` が欠損 WAV を指す不整合を防ぐこと。
 - プロジェクト内サブディレクトリ（`audio/` 等）のパス検証 → `resolve()` がルート内であっても途中のシンボリックリンク／ジャンクションによる別ファイル上書きを防ぐため、親からターゲットまでの各コンポーネントでリンク／ジャンクションを拒否すること。
 - 録音ストリーム等のリソース解放 → 録音開始から停止までの入力待ち区間は `try/finally`（または例外時クリーンアップ）で `stop_recording()` を必ず呼び、中断時にデバイスストリームを開放し漏らさないこと。
+- `whisper_lora/` 再エクスポートの更新順序 → 「WAV 原子的書き出し → `metadata.csv`・設定・ノートブックの原子的書き出し → 対象外 WAV の削除」の順にし、書き込み失敗時に古い `metadata.csv` が削除済み WAV を参照する不整合を防ぐこと。
+- 大量バイナリ（WAV 等）のエクスポート検証とコピー → 全件の事前ヘッダ検証で欠損・破損を早期拒否したうえで、コピー時は全件をメモリに溜め込まず 1 件ずつ「上限サイズ付き読み込み → 読んだバイト列をメモリ上で再検証 → 原子的書き出し」とし、メモリ増大と TOCTOU を防ぐこと。
 
 ## Core 層のテキスト処理・アーキテクチャ規約
 - Core 層（`service.py` / `model.py`）での行分割 → `str.splitlines()` を使わず `\r\n` / `\r` 正規化後の `split("\n")` を使うこと（`splitlines()` は U+2028・U+0085 等でも行を分けてしまい JSONL/TXT の 1 発話が分断・破損するため）。また `io.StringIO` 回避のために Core へ `io` を import しないこと。
@@ -17,3 +19,7 @@
 
 ## OS 差異・テスト
 - Windows 環境でのルート外リンク脱出テスト → 権限不足で `os.symlink` が `OSError` になる場合はテストをスキップせず、ディレクトリジャンクション（`mklink /J`）等を使って本物のリンク経由の `SecurityBoundaryError` を検証すること。
+
+## ML・出力契約
+- Whisper + PEFT LoRA + `gradient_checkpointing=True` の学習設定 → `Seq2SeqTrainingArguments` に `gradient_checkpointing_kwargs={"use_reentrant": False}`（またはエンコーダ入力の勾配有効化）を指定すること（既定の `use_reentrant=True` では凍結モデルの入力が勾配を持たず `trainer.train()` 開始時に失敗するため）。
+- Whisper への `language` 受け渡し → プロジェクト側で `ja-JP` 等の地域付きコードを許容する場合でも、`WhisperProcessor` へ渡すエクスポート・学習設定では主言語コード（例: `ja`）へ正規化すること。

@@ -162,7 +162,7 @@ def _is_link_or_junction(path: Path) -> bool:
 class WavRepository:
     """Handles path-guarded atomic WAV file persistence and validation."""
 
-    def _resolve_audio_path(self, project_dir: Path, audio_relpath: str) -> Path:
+    def resolve_audio_path(self, project_dir: Path, audio_relpath: str) -> Path:
         reject_nul_bytes(project_dir)
         reject_nul_bytes(audio_relpath)
 
@@ -211,7 +211,7 @@ class WavRepository:
     ) -> WavMetadata:
         """Validate PCM buffer and atomically write a WAV file inside project_dir/audio/."""
         metadata = validate_audio_buffer(buffer, expected_spec=expected_spec)
-        target = self._resolve_audio_path(project_dir, audio_relpath)
+        target = self.resolve_audio_path(project_dir, audio_relpath)
 
         tmp_path: Path | None = None
         try:
@@ -252,7 +252,7 @@ class WavRepository:
         expected_spec: AudioSpec | None = None,
     ) -> WavMetadata:
         """Read and validate WAV header metadata without loading full PCM frames."""
-        target = self._resolve_audio_path(project_dir, audio_relpath)
+        target = self.resolve_audio_path(project_dir, audio_relpath)
         try:
             exists_as_file = target.exists() and target.is_file()
         except OSError as exc:
@@ -298,7 +298,7 @@ class WavRepository:
             audio_relpath,
             expected_spec=expected_spec,
         )
-        target = self._resolve_audio_path(project_dir, audio_relpath)
+        target = self.resolve_audio_path(project_dir, audio_relpath)
 
         try:
             with wave.open(str(target), "rb") as wf:
@@ -317,7 +317,7 @@ class WavRepository:
 
     def delete_wav(self, project_dir: Path, audio_relpath: str) -> bool:
         """Delete a WAV file inside project_dir/audio/ if it exists."""
-        target = self._resolve_audio_path(project_dir, audio_relpath)
+        target = self.resolve_audio_path(project_dir, audio_relpath)
         try:
             if target.exists():
                 if not target.is_file():

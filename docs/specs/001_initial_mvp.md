@@ -31,7 +31,7 @@
 - [x] `metadata.csv` は `file_name,transcription,split` 形式で、`file_name` が POSIX 相対パス（`audio/001.wav`）であり、Hugging Face `audiofolder` 互換になっている
 - [x] `train_colab.ipynb` が有効な nbformat v4 JSON であり、Google Drive マウント（`/content/drive/MyDrive/whisper_lora`）、依存インストール、`train_config.json` 読み込み、Whisper LoRA 学習、マージ済みモデル保存のセルを含んでいる
 - [x] 録音済み発話が 2 件未満の場合など、train/validation 分割不能な入力、および `eval_ratio` 境界外・元 WAV 欠損/破損を明確なエラーで拒否する
-- [x] `drive_root` 不正入力（非 `/` 始まり・制御文字・`..`・NUL）を拒否し、`train_colab.ipynb` へ `json.dumps()` 経由で安全に埋め込める
+- [x] `--drive-root` オプションを含む `drive_root` 不正入力（非 `/` 始まり・制御文字・`..`・NUL）を拒否し、`train_colab.ipynb` へ `json.dumps()` 経由で安全に埋め込める
 
 ## 5. デスクトップ GUI（`src/seimon/gui/`）
 - [ ] `python -m seimon`（または `seimon gui`）で WebView 不使用の `tkinter` デスクトップウィンドウが起動する

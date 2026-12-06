@@ -209,6 +209,8 @@ def test_colab_notebook_structure_and_required_cells() -> None:
         'row["split"] == "validation"',
         "LoraConfig",
         "Seq2SeqTrainer",
+        "use_reentrant",
+        'gradient_checkpointing_kwargs={"use_reentrant": False}',
         "merge_and_unload",
         "outputs/merged_model",
     ):
@@ -250,6 +252,31 @@ def test_validate_drive_root_rejects_malicious_and_invalid_paths(bad_drive_root:
 def test_colab_notebook_embeds_custom_drive_root_safely_via_json_dumps() -> None:
     custom_root = "/content/drive/My Drive/whisper_lora_v2/"
     nb = build_colab_notebook(ExportOptions(drive_root=custom_root))
+    overview_src = "".join(nb["cells"][0]["source"])
+    assert "My Drive/whisper_lora_v2" in overview_src
+    assert "MyDrive/whisper_lora" not in overview_src
     mount_cell_src = "".join(nb["cells"][1]["source"])
     assert 'DRIVE_ROOT = "/content/drive/My Drive/whisper_lora_v2"' in mount_cell_src
     ast.parse(mount_cell_src)
+
+
+@pytest.mark.parametrize(
+    ("raw_lang", "expected_lang"),
+    [
+        ("ja-JP", "ja"),
+        ("zh_CN", "zh"),
+        ("EN", "en"),
+    ],
+)
+def test_export_normalizes_regional_language_to_primary_subtag(
+    raw_lang: str, expected_lang: str
+) -> None:
+    opts = validate_export_options(ExportOptions(language=raw_lang))
+    assert opts.language == expected_lang
+
+    cfg = build_train_config(ExportOptions(language=raw_lang))
+    assert cfg["language"] == expected_lang
+
+    nb = build_colab_notebook(ExportOptions(language=raw_lang))
+    load_cell_src = "".join(nb["cells"][3]["source"])
+    assert f'DEFAULT_LANGUAGE = "{expected_lang}"' in load_cell_src
