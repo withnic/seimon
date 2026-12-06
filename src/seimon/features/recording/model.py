@@ -20,6 +20,18 @@ class SessionAction(StrEnum):
 
 
 @dataclass(frozen=True)
+class AudioDeviceInfo:
+    """Metadata describing an audio input or output hardware device."""
+
+    index: int
+    name: str
+    hostapi: str
+    max_input_channels: int
+    max_output_channels: int
+    default_samplerate: float
+
+
+@dataclass(frozen=True)
 class AudioBuffer:
     """In-memory PCM audio buffer independent of audio hardware or file I/O."""
 

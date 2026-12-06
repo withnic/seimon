@@ -21,7 +21,7 @@ from seimon.features.export.model import (
 )
 from seimon.features.export.repository import ExportRepository
 from seimon.features.export.service import build_export_plan
-from seimon.features.recording.model import RecordingOutcome
+from seimon.features.recording.model import AudioDeviceInfo, RecordingOutcome
 from seimon.features.recording.repository import (
     AudioDevice,
     SoundDeviceAudioDevice,
@@ -116,6 +116,35 @@ class GuiController:
         self._is_playing = False
         self._is_busy = False
         self._recording_utterance_id: str | None = None
+        self._input_devices: list[AudioDeviceInfo] = []
+        self._output_devices: list[AudioDeviceInfo] = []
+        self._selected_input_device: int | None = None
+        self._selected_output_device: int | None = None
+        self._devices_loaded = False
+
+    @property
+    def input_devices(self) -> list[AudioDeviceInfo]:
+        """Discovered audio input (microphone) devices."""
+        with self._lock:
+            return list(self._input_devices)
+
+    @property
+    def output_devices(self) -> list[AudioDeviceInfo]:
+        """Discovered audio output (speaker/headphone) devices."""
+        with self._lock:
+            return list(self._output_devices)
+
+    @property
+    def selected_input_device(self) -> int | None:
+        """Selected input device index, or None for system default."""
+        with self._lock:
+            return self._selected_input_device
+
+    @property
+    def selected_output_device(self) -> int | None:
+        """Selected output device index, or None for system default."""
+        with self._lock:
+            return self._selected_output_device
 
     @property
     def project(self) -> Project | None:
@@ -224,6 +253,94 @@ class GuiController:
             if self._project is None:
                 return None
             return summarize_project(self._project)
+
+    def refresh_audio_devices(self) -> tuple[list[AudioDeviceInfo], list[AudioDeviceInfo]]:
+        """Query available audio input/output devices and reset stale selections."""
+        with self._lock:
+            self._guard_idle()
+            audio_device = self._audio_device
+            prev_in = self._selected_input_device
+            prev_out = self._selected_output_device
+
+        list_fn = getattr(audio_device, "list_devices", None)
+        inputs, outputs = list_fn() if callable(list_fn) else ([], [])
+        input_list = list(inputs)
+        output_list = list(outputs)
+
+        in_ids = {d.index for d in input_list}
+        out_ids = {d.index for d in output_list}
+        next_in = prev_in if prev_in in in_ids else None
+        next_out = prev_out if prev_out in out_ids else None
+
+        if prev_in is not None and next_in is None:
+            setter = getattr(audio_device, "set_input_device", None)
+            if callable(setter):
+                setter(None)
+        if prev_out is not None and next_out is None:
+            setter = getattr(audio_device, "set_output_device", None)
+            if callable(setter):
+                setter(None)
+
+        with self._lock:
+            self._input_devices = input_list
+            self._output_devices = output_list
+            self._selected_input_device = next_in
+            self._selected_output_device = next_out
+            self._devices_loaded = True
+
+        self._notify_state_change()
+        return list(input_list), list(output_list)
+
+    def _select_audio_device(
+        self,
+        *,
+        kind: str,
+        device_index: int | None,
+        devices: list[AudioDeviceInfo],
+        setter_name: str,
+    ) -> str:
+        if device_index is not None and (isinstance(device_index, bool) or device_index < 0):
+            raise ValidationError(f"Invalid {kind} device index: {device_index!r}")
+
+        chosen_label = "システム既定"
+        if device_index is not None:
+            matched = next((d for d in devices if d.index == device_index), None)
+            if self._devices_loaded and matched is None:
+                raise ValidationError(f"Unknown {kind} device index: {device_index}")
+            chosen_label = matched.name if matched is not None else f"#{device_index}"
+
+        setter = getattr(self._audio_device, setter_name, None)
+        if callable(setter):
+            setter(device_index)
+        return chosen_label
+
+    def set_input_device(self, device_index: int | None) -> None:
+        """Select input (microphone) device index, or None for system default."""
+        with self._lock:
+            self._guard_idle()
+            chosen_label = self._select_audio_device(
+                kind="input",
+                device_index=device_index,
+                devices=self._input_devices,
+                setter_name="set_input_device",
+            )
+            self._selected_input_device = device_index
+        self._emit_log(f"入力デバイス（マイク）を変更しました: {chosen_label}")
+        self._notify_state_change()
+
+    def set_output_device(self, device_index: int | None) -> None:
+        """Select output (playback) device index, or None for system default."""
+        with self._lock:
+            self._guard_idle()
+            chosen_label = self._select_audio_device(
+                kind="output",
+                device_index=device_index,
+                devices=self._output_devices,
+                setter_name="set_output_device",
+            )
+            self._selected_output_device = device_index
+        self._emit_log(f"出力デバイスを変更しました: {chosen_label}")
+        self._notify_state_change()
 
     def create_project_from_script(
         self,

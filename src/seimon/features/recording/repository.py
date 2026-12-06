@@ -7,7 +7,7 @@ import wave
 from pathlib import Path
 from typing import Any, Protocol
 
-from seimon.features.recording.model import AudioBuffer, WavMetadata
+from seimon.features.recording.model import AudioBuffer, AudioDeviceInfo, WavMetadata
 from seimon.features.recording.service import validate_audio_buffer, validate_wav_metadata
 from seimon.features.script.model import AudioSpec
 from seimon.shared.errors import (
@@ -49,14 +49,94 @@ def _import_audio_libs() -> tuple[Any, Any]:
     return sd, np
 
 
+def _validate_device_index(device_index: int | None) -> int | None:
+    if device_index is None:
+        return None
+    if isinstance(device_index, bool) or not isinstance(device_index, int) or device_index < 0:
+        raise ValidationError(
+            f"Audio device index must be a non-negative integer or None, got {device_index!r}"
+        )
+    return device_index
+
+
 class SoundDeviceAudioDevice:
     """Real audio device implementation backed by sounddevice and numpy."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        input_device: int | None = None,
+        output_device: int | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._stream: Any | None = None
         self._chunks: list[bytes] = []
         self._active_spec: AudioSpec | None = None
+        self._input_device: int | None = _validate_device_index(input_device)
+        self._output_device: int | None = _validate_device_index(output_device)
+
+    @property
+    def input_device(self) -> int | None:
+        """Configured input device index, or None for system default."""
+        with self._lock:
+            return self._input_device
+
+    @property
+    def output_device(self) -> int | None:
+        """Configured output device index, or None for system default."""
+        with self._lock:
+            return self._output_device
+
+    def set_input_device(self, device_index: int | None) -> None:
+        """Select input device index (or None for system default) when not recording."""
+        validated = _validate_device_index(device_index)
+        with self._lock:
+            if self._stream is not None:
+                raise AudioDeviceError("Cannot change input device while recording is in progress")
+            self._input_device = validated
+
+    def set_output_device(self, device_index: int | None) -> None:
+        """Select output device index (or None for system default)."""
+        validated = _validate_device_index(device_index)
+        with self._lock:
+            self._output_device = validated
+
+    def list_devices(self) -> tuple[list[AudioDeviceInfo], list[AudioDeviceInfo]]:
+        """Query available audio input and output devices via sounddevice."""
+        sd, _ = _import_audio_libs()
+        try:
+            raw_devices = sd.query_devices()
+            raw_hostapis = sd.query_hostapis()
+        except Exception as exc:
+            raise AudioDeviceError(f"Failed to query audio devices: {exc}") from exc
+
+        hostapi_names: dict[int, str] = {}
+        for idx, api in enumerate(raw_hostapis or []):
+            if isinstance(api, dict):
+                hostapi_names[idx] = str(api.get("name", f"API {idx}"))
+
+        inputs: list[AudioDeviceInfo] = []
+        outputs: list[AudioDeviceInfo] = []
+        for idx, dev in enumerate(raw_devices or []):
+            if not isinstance(dev, dict):
+                continue
+            dev_index = int(dev.get("index", idx))
+            hostapi_idx = int(dev.get("hostapi", -1))
+            max_in = int(dev.get("max_input_channels", 0) or 0)
+            max_out = int(dev.get("max_output_channels", 0) or 0)
+            info = AudioDeviceInfo(
+                index=dev_index,
+                name=str(dev.get("name", f"Device {dev_index}")),
+                hostapi=hostapi_names.get(hostapi_idx, ""),
+                max_input_channels=max_in,
+                max_output_channels=max_out,
+                default_samplerate=float(dev.get("default_samplerate", 0.0) or 0.0),
+            )
+            if max_in > 0:
+                inputs.append(info)
+            if max_out > 0:
+                outputs.append(info)
+        return inputs, outputs
 
     def check_device(self) -> None:
         """Check that PortAudio is available and at least one device is present."""
@@ -76,17 +156,22 @@ class SoundDeviceAudioDevice:
                 raise AudioDeviceError("Recording is already in progress")
             self._chunks = []
             self._active_spec = audio_spec
+            input_device = self._input_device
 
             def _callback(indata: Any, _frames: int, _time_info: Any, _status: Any) -> None:
                 self._chunks.append(bytes(indata))
 
+            stream_kwargs: dict[str, Any] = {
+                "samplerate": audio_spec.sample_rate,
+                "channels": audio_spec.channels,
+                "dtype": "int16",
+                "callback": _callback,
+            }
+            if input_device is not None:
+                stream_kwargs["device"] = input_device
+
             try:
-                stream = sd.InputStream(
-                    samplerate=audio_spec.sample_rate,
-                    channels=audio_spec.channels,
-                    dtype="int16",
-                    callback=_callback,
-                )
+                stream = sd.InputStream(**stream_kwargs)
                 stream.start()
             except Exception as exc:
                 self._stream = None
@@ -123,13 +208,18 @@ class SoundDeviceAudioDevice:
         )
 
     def play(self, buffer: AudioBuffer) -> None:
-        """Play a validated 16-bit PCM AudioBuffer through the default output device."""
+        """Play a validated 16-bit PCM AudioBuffer through the configured output device."""
         sd, np = _import_audio_libs()
+        with self._lock:
+            output_device = self._output_device
         try:
             samples = np.frombuffer(buffer.pcm_bytes, dtype="<i2")
             if buffer.channels > 1:
                 samples = samples.reshape(-1, buffer.channels)
-            sd.play(samples, samplerate=buffer.sample_rate)
+            if output_device is not None:
+                sd.play(samples, samplerate=buffer.sample_rate, device=output_device)
+            else:
+                sd.play(samples, samplerate=buffer.sample_rate)
             sd.wait()
         except Exception as exc:
             raise AudioDeviceError(f"Failed to play audio: {exc}") from exc

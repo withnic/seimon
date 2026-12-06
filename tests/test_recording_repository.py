@@ -6,6 +6,7 @@ import subprocess
 import sys
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -278,3 +279,133 @@ def test_wav_repository_rejects_internal_audio_links_preserving_existing_wav(
     finally:
         if created_file_symlink:
             target_003.unlink(missing_ok=True)
+
+
+def test_sounddevice_audio_device_lists_and_selects_input_output_devices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_stream_kwargs: list[dict[str, Any]] = []
+    captured_play_kwargs: list[dict[str, Any]] = []
+    wait_calls = 0
+
+    class FakeInputStream:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_stream_kwargs.append(kwargs)
+
+        def start(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class FakeSoundDevice:
+        InputStream = FakeInputStream
+
+        @staticmethod
+        def query_hostapis() -> list[dict[str, Any]]:
+            return [{"name": "MME"}, {"name": "WASAPI"}]
+
+        @staticmethod
+        def query_devices() -> list[dict[str, Any]]:
+            return [
+                {
+                    "index": 0,
+                    "name": "USB Mic",
+                    "hostapi": 1,
+                    "max_input_channels": 2,
+                    "max_output_channels": 0,
+                    "default_samplerate": 48000.0,
+                },
+                {
+                    "index": 1,
+                    "name": "Headphones",
+                    "hostapi": 1,
+                    "max_input_channels": 0,
+                    "max_output_channels": 2,
+                    "default_samplerate": 48000.0,
+                },
+                {
+                    "index": 2,
+                    "name": "Headset",
+                    "hostapi": 0,
+                    "max_input_channels": 1,
+                    "max_output_channels": 2,
+                    "default_samplerate": 16000.0,
+                },
+            ]
+
+        @staticmethod
+        def play(_samples: Any, **kwargs: Any) -> None:
+            captured_play_kwargs.append(kwargs)
+
+        @staticmethod
+        def wait() -> None:
+            nonlocal wait_calls
+            wait_calls += 1
+
+    fake_numpy = SimpleNamespace(frombuffer=lambda raw, dtype: raw)
+    monkeypatch.setitem(sys.modules, "sounddevice", FakeSoundDevice)
+    monkeypatch.setitem(sys.modules, "numpy", fake_numpy)
+
+    device = SoundDeviceAudioDevice()
+    inputs, outputs = device.list_devices()
+    assert [d.index for d in inputs] == [0, 2]
+    assert inputs[0].name == "USB Mic"
+    assert inputs[0].hostapi == "WASAPI"
+    assert [d.index for d in outputs] == [1, 2]
+    assert outputs[0].name == "Headphones"
+
+    with pytest.raises(ValidationError):
+        device.set_input_device(-1)
+    with pytest.raises(ValidationError):
+        device.set_output_device(-2)
+
+    device.set_input_device(0)
+    device.set_output_device(1)
+    assert device.input_device == 0
+    assert device.output_device == 1
+
+    from seimon.features.script.model import AudioSpec
+
+    device.start_recording(AudioSpec())
+    with pytest.raises(AudioDeviceError, match="while recording"):
+        device.set_input_device(2)
+    device.stop_recording()
+    assert captured_stream_kwargs[-1]["device"] == 0
+
+    device.play(_make_buffer(0.5))
+    assert captured_play_kwargs[-1]["device"] == 1
+    assert wait_calls == 1
+
+    # Resetting back to system default omits explicit device keyword
+    device.set_input_device(None)
+    device.set_output_device(None)
+    device.start_recording(AudioSpec())
+    device.stop_recording()
+    device.play(_make_buffer(0.5))
+    assert "device" not in captured_stream_kwargs[-1]
+    assert "device" not in captured_play_kwargs[-1]
+
+
+def test_sounddevice_audio_device_list_devices_translates_query_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BrokenSoundDevice:
+        @staticmethod
+        def query_devices() -> list[dict[str, Any]]:
+            raise RuntimeError("PortAudio query failed")
+
+        @staticmethod
+        def query_hostapis() -> list[dict[str, Any]]:
+            return []
+
+    monkeypatch.setitem(sys.modules, "sounddevice", BrokenSoundDevice)
+    monkeypatch.setitem(sys.modules, "numpy", SimpleNamespace())
+
+    device = SoundDeviceAudioDevice()
+    with pytest.raises(AudioDeviceError) as exc_info:
+        device.list_devices()
+    assert exc_info.value.exit_code == 4

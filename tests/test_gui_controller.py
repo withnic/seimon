@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from seimon.features.recording.model import AudioBuffer, SessionAction
+from seimon.features.recording.model import AudioBuffer, AudioDeviceInfo, SessionAction
 from seimon.features.recording.repository import WavRepository
 from seimon.features.script.model import AudioSpec, UtteranceStatus
 from seimon.gui.controller import GuiController
@@ -471,3 +471,92 @@ def test_gui_controller_cancel_recording_waits_for_start_and_closes_stream(tmp_p
     assert audio_device.is_stream_open is False
     assert controller.is_recording is False
     assert controller.is_busy is False
+
+
+def test_gui_controller_refreshes_and_selects_audio_devices(tmp_path: Path) -> None:
+    class DeviceSelectableFakeAudio(FakeAudioDevice):
+        def __init__(self, takes: list[AudioBuffer]) -> None:
+            super().__init__(takes)
+            self.inputs = [
+                AudioDeviceInfo(
+                    index=1,
+                    name="Desk USB Mic",
+                    hostapi="WASAPI",
+                    max_input_channels=1,
+                    max_output_channels=0,
+                    default_samplerate=48000.0,
+                ),
+                AudioDeviceInfo(
+                    index=3,
+                    name="Built-in Mic",
+                    hostapi="MME",
+                    max_input_channels=2,
+                    max_output_channels=0,
+                    default_samplerate=44100.0,
+                ),
+            ]
+            self.outputs = [
+                AudioDeviceInfo(
+                    index=2,
+                    name="Studio Headphones",
+                    hostapi="WASAPI",
+                    max_input_channels=0,
+                    max_output_channels=2,
+                    default_samplerate=48000.0,
+                ),
+            ]
+            self.selected_in: int | None = None
+            self.selected_out: int | None = None
+
+        def list_devices(self) -> tuple[list[AudioDeviceInfo], list[AudioDeviceInfo]]:
+            return list(self.inputs), list(self.outputs)
+
+        def set_input_device(self, device_index: int | None) -> None:
+            self.selected_in = device_index
+
+        def set_output_device(self, device_index: int | None) -> None:
+            self.selected_out = device_index
+
+    audio_dev = DeviceSelectableFakeAudio([_pcm(1.0)])
+    logs: list[str] = []
+    controller = GuiController(
+        clock=FakeClock(),
+        audio_device=audio_dev,
+        on_log=logs.append,
+    )
+
+    inputs, outputs = controller.refresh_audio_devices()
+    assert [d.index for d in inputs] == [1, 3]
+    assert [d.index for d in outputs] == [2]
+
+    controller.set_input_device(1)
+    controller.set_output_device(2)
+    assert controller.selected_input_device == 1
+    assert controller.selected_output_device == 2
+    assert audio_dev.selected_in == 1
+    assert audio_dev.selected_out == 2
+    assert any("Desk USB Mic" in line for line in logs)
+    assert any("Studio Headphones" in line for line in logs)
+
+    with pytest.raises(ValidationError, match="Unknown input device"):
+        controller.set_input_device(99)
+    with pytest.raises(ValidationError, match="Unknown output device"):
+        controller.set_output_device(99)
+
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("デバイステスト\n", encoding="utf-8")
+    controller.create_project_from_script(tmp_path / "proj", script_file)
+
+    controller.start_recording()
+    with pytest.raises(ValidationError, match="while recording is in progress"):
+        controller.set_input_device(3)
+    with pytest.raises(ValidationError, match="while recording is in progress"):
+        controller.set_output_device(None)
+    controller.stop_recording()
+
+    # Unplugged selected input device resets to None (system default) on refresh
+    audio_dev.inputs = [audio_dev.inputs[1]]
+    controller.refresh_audio_devices()
+    assert controller.selected_input_device is None
+    assert audio_dev.selected_in is None
+    assert controller.selected_output_device == 2

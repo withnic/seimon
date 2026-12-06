@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from seimon.features.evaluation.model import DEFAULT_EVAL_MODEL_RELPATH
+from seimon.features.recording.model import AudioDeviceInfo
 from seimon.features.script.model import Utterance, UtteranceStatus
 from seimon.features.training.model import (
     DEFAULT_BASE_MODEL,
@@ -20,6 +21,15 @@ _STATUS_LABELS: dict[UtteranceStatus, str] = {
     UtteranceStatus.RECORDED: "録音済",
     UtteranceStatus.SKIPPED: "スキップ",
 }
+
+
+_DEFAULT_DEVICE_LABEL = "既定（システム標準）"
+
+
+def _format_device_label(device: AudioDeviceInfo) -> str:
+    if device.hostapi:
+        return f"[{device.index}] {device.name} ({device.hostapi})"
+    return f"[{device.index}] {device.name}"
 
 
 def _excerpt_text(text: str, max_chars: int = 36) -> str:
@@ -49,6 +59,9 @@ class SeimonApp:
         self._destroyed = False
         self._closing = False
         self._updating_tree = False
+        self._updating_devices = False
+        self._input_option_ids: list[int | None] = [None]
+        self._output_option_ids: list[int | None] = [None]
 
         self._controller = (
             controller
@@ -71,6 +84,7 @@ class SeimonApp:
 
         self._build_ui()
         self._refresh_ui()
+        self._refresh_devices_async(show_error_dialog=False)
 
         if initial_project_dir is not None:
             self._run_async(
@@ -97,7 +111,7 @@ class SeimonApp:
         ttk = self._ttk
 
         self._root.columnconfigure(0, weight=1)
-        self._root.rowconfigure(1, weight=1)
+        self._root.rowconfigure(2, weight=1)
 
         toolbar = ttk.Frame(self._root, padding=(10, 8))
         toolbar.grid(row=0, column=0, sticky="ew")
@@ -129,8 +143,45 @@ class SeimonApp:
             row=0, column=3, sticky="ew"
         )
 
+        device_bar = ttk.Frame(self._root, padding=(10, 0, 10, 6))
+        device_bar.grid(row=1, column=0, sticky="ew")
+        device_bar.columnconfigure(1, weight=1)
+        device_bar.columnconfigure(3, weight=1)
+
+        ttk.Label(device_bar, text="マイク:").grid(row=0, column=0, sticky="w", padx=(0, 4))
+        self._input_device_var = tk.StringVar(value=_DEFAULT_DEVICE_LABEL)
+        self._combo_input = ttk.Combobox(
+            device_bar,
+            textvariable=self._input_device_var,
+            values=[_DEFAULT_DEVICE_LABEL],
+            state="readonly",
+            width=30,
+        )
+        self._combo_input.grid(row=0, column=1, sticky="ew", padx=(0, 10))
+        self._combo_input.bind("<<ComboboxSelected>>", self._handle_select_input_device)
+
+        ttk.Label(device_bar, text="出力:").grid(row=0, column=2, sticky="w", padx=(0, 4))
+        self._output_device_var = tk.StringVar(value=_DEFAULT_DEVICE_LABEL)
+        self._combo_output = ttk.Combobox(
+            device_bar,
+            textvariable=self._output_device_var,
+            values=[_DEFAULT_DEVICE_LABEL],
+            state="readonly",
+            width=30,
+        )
+        self._combo_output.grid(row=0, column=3, sticky="ew", padx=(0, 8))
+        self._combo_output.bind("<<ComboboxSelected>>", self._handle_select_output_device)
+
+        self._btn_refresh_devices = ttk.Button(
+            device_bar,
+            text="更新",
+            command=self._handle_refresh_devices,
+            width=6,
+        )
+        self._btn_refresh_devices.grid(row=0, column=4, sticky="e")
+
         paned = ttk.PanedWindow(self._root, orient=tk.HORIZONTAL)
-        paned.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        paned.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
 
         left_frame = ttk.Frame(paned, padding=6)
         left_frame.columnconfigure(0, weight=1)
@@ -484,7 +535,46 @@ class SeimonApp:
                 self._set_utterance_text(selected.text)
 
         self._refresh_tree(project.utterances if project is not None else [], selected)
+        self._refresh_devices_ui(is_recording or is_busy or self._closing)
         self._refresh_buttons(project is not None, selected, is_recording, is_busy)
+
+    def _refresh_devices_ui(self, blocked: bool) -> None:
+        self._updating_devices = True
+        try:
+            for combo, var, devices, selected_id, id_attr in (
+                (
+                    self._combo_input,
+                    self._input_device_var,
+                    self._controller.input_devices,
+                    self._controller.selected_input_device,
+                    "_input_option_ids",
+                ),
+                (
+                    self._combo_output,
+                    self._output_device_var,
+                    self._controller.output_devices,
+                    self._controller.selected_output_device,
+                    "_output_option_ids",
+                ),
+            ):
+                labels = [_DEFAULT_DEVICE_LABEL]
+                option_ids: list[int | None] = [None]
+                selected_label = _DEFAULT_DEVICE_LABEL
+                for dev in devices:
+                    label = _format_device_label(dev)
+                    labels.append(label)
+                    option_ids.append(dev.index)
+                    if dev.index == selected_id:
+                        selected_label = label
+                setattr(self, id_attr, option_ids)
+                combo.configure(values=labels)
+                var.set(selected_label)
+                combo.configure(state="disabled" if blocked else "readonly")
+            self._btn_refresh_devices.configure(
+                state=self._tk.DISABLED if blocked else self._tk.NORMAL
+            )
+        finally:
+            self._updating_devices = False
 
     def _refresh_tree(
         self,
@@ -642,6 +732,61 @@ class SeimonApp:
             self._controller.select_utterance(utterance_id)
         except SeimonError as exc:
             self._show_error("発話選択", str(exc))
+
+    def _refresh_devices_async(self, *, show_error_dialog: bool) -> None:
+        def _worker() -> None:
+            try:
+                self._controller.refresh_audio_devices()
+            except SeimonError as exc:
+                msg = str(exc)
+                if show_error_dialog:
+                    self._schedule_ui(lambda: self._show_error("音声デバイス更新", msg))
+                else:
+                    self._schedule_ui(lambda: self._append_log(f"[WARN] 音声デバイス取得: {msg}"))
+            except Exception as exc:
+                msg = f"{type(exc).__name__}: {exc}"
+                if show_error_dialog:
+                    self._schedule_ui(lambda: self._show_error("音声デバイス更新", msg))
+                else:
+                    self._schedule_ui(lambda: self._append_log(f"[WARN] 音声デバイス取得: {msg}"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _handle_refresh_devices(self) -> None:
+        self._refresh_devices_async(show_error_dialog=True)
+
+    def _handle_select_device(
+        self,
+        combo: Any,
+        option_ids: list[int | None],
+        setter: Callable[[int | None], None],
+        title: str,
+    ) -> None:
+        if self._updating_devices or self._closing:
+            return
+        idx = combo.current()
+        if idx < 0 or idx >= len(option_ids):
+            return
+        try:
+            setter(option_ids[idx])
+        except SeimonError as exc:
+            self._show_error(title, str(exc))
+
+    def _handle_select_input_device(self, _event: Any) -> None:
+        self._handle_select_device(
+            self._combo_input,
+            self._input_option_ids,
+            self._controller.set_input_device,
+            "マイク選択",
+        )
+
+    def _handle_select_output_device(self, _event: Any) -> None:
+        self._handle_select_device(
+            self._combo_output,
+            self._output_option_ids,
+            self._controller.set_output_device,
+            "出力デバイス選択",
+        )
 
     def _handle_new_project(self) -> None:
         script_file = self._filedialog.askopenfilename(
