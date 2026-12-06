@@ -1,0 +1,330 @@
+"""Pure Core logic for script parsing, validation, project creation, and serialization."""
+
+import csv
+import json
+import unicodedata
+from typing import Any
+
+from seimon.features.script.model import (
+    MAX_UTTERANCE_LENGTH,
+    MIN_UTTERANCE_LENGTH,
+    PROJECT_SCHEMA_VERSION,
+    AudioSpec,
+    Project,
+    ProjectStatusSummary,
+    Utterance,
+    UtteranceStatus,
+)
+from seimon.shared.clock import Clock
+from seimon.shared.errors import ValidationError
+
+_SUPPORTED_EXTENSIONS = frozenset({".txt", ".csv", ".jsonl"})
+
+
+def normalize_utterance_text(raw: str) -> str:
+    """Strip BOM and control characters, trim whitespace, and validate length (1-500 chars)."""
+    if not isinstance(raw, str):
+        raise ValidationError("Utterance text must be a string")
+
+    cleaned = "".join(
+        ch for ch in raw if ch != "\ufeff" and unicodedata.category(ch) != "Cc"
+    ).strip()
+
+    if len(cleaned) < MIN_UTTERANCE_LENGTH:
+        raise ValidationError("Utterance text must not be empty after normalization")
+    if len(cleaned) > MAX_UTTERANCE_LENGTH:
+        raise ValidationError(
+            f"Utterance text exceeds maximum length ({len(cleaned)} > {MAX_UTTERANCE_LENGTH})"
+        )
+    return cleaned
+
+
+def parse_script(content: str, ext: str) -> list[str]:
+    """Parse script text (.txt, .csv, or .jsonl) into a non-empty list of normalized texts."""
+    ext_lower = ext.lower()
+    if ext_lower not in _SUPPORTED_EXTENSIONS:
+        raise ValidationError(f"Unsupported script extension: {ext}")
+
+    body = content.lstrip("\ufeff")
+    if ext_lower == ".txt":
+        texts = _parse_txt(body)
+    elif ext_lower == ".csv":
+        texts = _parse_csv(body)
+    else:
+        texts = _parse_jsonl(body)
+
+    if not texts:
+        raise ValidationError("Script contains zero utterances")
+    return texts
+
+
+def _parse_txt(content: str) -> list[str]:
+    texts: list[str] = []
+    for raw_line in content.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        texts.append(normalize_utterance_text(stripped))
+    return texts
+
+
+def _parse_csv(content: str) -> list[str]:
+    lines = content.splitlines(keepends=True)
+    reader = csv.DictReader(lines)
+    fieldnames = reader.fieldnames or []
+    if "text" in fieldnames:
+        column = "text"
+    elif "transcription" in fieldnames:
+        column = "transcription"
+    else:
+        raise ValidationError("CSV script must contain a 'text' or 'transcription' column")
+
+    texts: list[str] = []
+    for row_index, row in enumerate(reader, start=2):
+        value = row.get(column)
+        if value is None:
+            raise ValidationError(f"Missing '{column}' value at CSV line {row_index}")
+        texts.append(normalize_utterance_text(value))
+    return texts
+
+
+def _parse_jsonl(content: str) -> list[str]:
+    texts: list[str] = []
+    for line_no, raw_line in enumerate(content.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValidationError(f"Invalid JSONL at line {line_no}: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ValidationError(f"JSONL line {line_no} must be a JSON object")
+
+        if "text" in obj and obj["text"] is not None:
+            raw_text = obj["text"]
+        elif "transcription" in obj and obj["transcription"] is not None:
+            raw_text = obj["transcription"]
+        else:
+            raise ValidationError(
+                f"JSONL line {line_no} must contain a 'text' or 'transcription' string"
+            )
+
+        if not isinstance(raw_text, str):
+            raise ValidationError(f"JSONL line {line_no} utterance field must be a string")
+        texts.append(normalize_utterance_text(raw_text))
+    return texts
+
+
+def assign_utterance_ids(texts: list[str]) -> list[Utterance]:
+    """Assign zero-padded sequential IDs (at least 3 digits) to utterance texts."""
+    if not texts:
+        raise ValidationError("Cannot assign IDs to empty utterance list")
+
+    width = max(3, len(str(len(texts))))
+    return [Utterance(id=f"{idx:0{width}d}", text=text) for idx, text in enumerate(texts, start=1)]
+
+
+def create_project(
+    texts: list[str],
+    project_name: str,
+    language: str,
+    clock: Clock,
+) -> Project:
+    """Create a new Project entity from parsed utterance texts."""
+    clean_name = project_name.strip()
+    if not clean_name:
+        raise ValidationError("Project name must not be empty")
+    clean_lang = language.strip()
+    if not clean_lang:
+        raise ValidationError("Language must not be empty")
+
+    now = clock.now_iso()
+    utterances = assign_utterance_ids(texts)
+    return Project(
+        version=PROJECT_SCHEMA_VERSION,
+        project_name=clean_name,
+        language=clean_lang,
+        created_at=now,
+        updated_at=now,
+        audio_spec=AudioSpec(),
+        utterances=utterances,
+    )
+
+
+def summarize_project(project: Project) -> ProjectStatusSummary:
+    """Compute progress counts and total recorded audio duration for a Project."""
+    recorded = 0
+    pending = 0
+    skipped = 0
+    total_duration = 0.0
+
+    for utterance in project.utterances:
+        if utterance.status == UtteranceStatus.RECORDED:
+            recorded += 1
+            if utterance.duration_sec is not None:
+                total_duration += utterance.duration_sec
+        elif utterance.status == UtteranceStatus.PENDING:
+            pending += 1
+        elif utterance.status == UtteranceStatus.SKIPPED:
+            skipped += 1
+
+    return ProjectStatusSummary(
+        total=len(project.utterances),
+        recorded=recorded,
+        pending=pending,
+        skipped=skipped,
+        total_duration_sec=round(total_duration, 6),
+    )
+
+
+def project_to_dict(project: Project) -> dict[str, Any]:
+    """Serialize a Project entity to a JSON-compatible dictionary."""
+    return {
+        "version": project.version,
+        "project_name": project.project_name,
+        "language": project.language,
+        "created_at": project.created_at,
+        "updated_at": project.updated_at,
+        "audio_spec": {
+            "sample_rate": project.audio_spec.sample_rate,
+            "channels": project.audio_spec.channels,
+            "sample_width_bytes": project.audio_spec.sample_width_bytes,
+        },
+        "utterances": [
+            {
+                "id": u.id,
+                "text": u.text,
+                "status": u.status.value,
+                "audio_relpath": u.audio_relpath,
+                "duration_sec": u.duration_sec,
+                "recorded_at": u.recorded_at,
+                "retake_count": u.retake_count,
+            }
+            for u in project.utterances
+        ],
+    }
+
+
+def _require_non_empty_str(obj: dict[str, Any], key: str) -> str:
+    value = obj.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"Missing or invalid string field: '{key}'")
+    return value
+
+
+def _require_positive_int(obj: dict[str, Any], key: str) -> int:
+    value = obj.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValidationError(f"Field '{key}' must be a positive integer")
+    return value
+
+
+def project_from_dict(data: dict[str, Any]) -> Project:
+    """Validate and deserialize a dictionary into a Project entity."""
+    if not isinstance(data, dict):
+        raise ValidationError("Project manifest must be a JSON object")
+
+    version = data.get("version")
+    if isinstance(version, bool) or version != PROJECT_SCHEMA_VERSION:
+        raise ValidationError(
+            f"Unsupported project manifest version: {version!r} (expected {PROJECT_SCHEMA_VERSION})"
+        )
+
+    project_name = _require_non_empty_str(data, "project_name")
+    language = _require_non_empty_str(data, "language")
+    created_at = _require_non_empty_str(data, "created_at")
+    updated_at = _require_non_empty_str(data, "updated_at")
+
+    raw_audio_spec = data.get("audio_spec")
+    if not isinstance(raw_audio_spec, dict):
+        raise ValidationError("Missing or invalid 'audio_spec' object")
+    audio_spec = AudioSpec(
+        sample_rate=_require_positive_int(raw_audio_spec, "sample_rate"),
+        channels=_require_positive_int(raw_audio_spec, "channels"),
+        sample_width_bytes=_require_positive_int(raw_audio_spec, "sample_width_bytes"),
+    )
+
+    raw_utterances = data.get("utterances")
+    if not isinstance(raw_utterances, list):
+        raise ValidationError("Field 'utterances' must be a list")
+
+    utterances: list[Utterance] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_utterances):
+        if not isinstance(item, dict):
+            raise ValidationError(f"Utterance entry at index {idx} must be an object")
+
+        utterance_id = _require_non_empty_str(item, "id")
+        if utterance_id in seen_ids:
+            raise ValidationError(f"Duplicate utterance ID: '{utterance_id}'")
+        seen_ids.add(utterance_id)
+
+        raw_text = item.get("text")
+        if not isinstance(raw_text, str):
+            raise ValidationError(f"Utterance '{utterance_id}' text must be a string")
+        text = normalize_utterance_text(raw_text)
+
+        raw_status = item.get("status")
+        if not isinstance(raw_status, str):
+            raise ValidationError(f"Utterance '{utterance_id}' status must be a string")
+        try:
+            status = UtteranceStatus(raw_status)
+        except ValueError as exc:
+            raise ValidationError(
+                f"Utterance '{utterance_id}' has invalid status: {raw_status!r}"
+            ) from exc
+
+        audio_relpath = item.get("audio_relpath")
+        if audio_relpath is not None and (not isinstance(audio_relpath, str) or not audio_relpath):
+            raise ValidationError(
+                f"Utterance '{utterance_id}' audio_relpath must be null or a non-empty string"
+            )
+
+        duration_sec = item.get("duration_sec")
+        if duration_sec is not None:
+            if (
+                isinstance(duration_sec, bool)
+                or not isinstance(duration_sec, int | float)
+                or duration_sec < 0
+            ):
+                raise ValidationError(
+                    f"Utterance '{utterance_id}' duration_sec must be null or non-negative number"
+                )
+            duration_sec = float(duration_sec)
+
+        recorded_at = item.get("recorded_at")
+        if recorded_at is not None and (
+            not isinstance(recorded_at, str) or not recorded_at.strip()
+        ):
+            raise ValidationError(
+                f"Utterance '{utterance_id}' recorded_at must be null or a non-empty string"
+            )
+
+        retake_count = item.get("retake_count", 0)
+        if isinstance(retake_count, bool) or not isinstance(retake_count, int) or retake_count < 0:
+            raise ValidationError(
+                f"Utterance '{utterance_id}' retake_count must be a non-negative integer"
+            )
+
+        utterances.append(
+            Utterance(
+                id=utterance_id,
+                text=text,
+                status=status,
+                audio_relpath=audio_relpath,
+                duration_sec=duration_sec,
+                recorded_at=recorded_at,
+                retake_count=retake_count,
+            )
+        )
+
+    return Project(
+        version=PROJECT_SCHEMA_VERSION,
+        project_name=project_name,
+        language=language,
+        created_at=created_at,
+        updated_at=updated_at,
+        audio_spec=audio_spec,
+        utterances=utterances,
+    )
