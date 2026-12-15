@@ -34,6 +34,7 @@ Core（features/*/model.py, features/*/service.py）  ←──  Infra（feature
 | **`export`** | エクスポート先選択・実行 UI・`export` コマンド | `train`/`validation` 決定論的分割・`metadata.csv` 生成・`train_config.json` / `train_colab.ipynb`（nbformat v4 JSON）生成 | `whisper_lora/` ディレクトリ作成・WAV コピー・CSV/JSON/ipynb 書き出し |
 | **`training`** | ローカル学習設定・実行・ログ表示 UI・`train` コマンド | `TrainConfig` バリデーション・データセット件数/パス計画・LoRA 設定組み立て（`torch` 等非依存） | `torch`/`transformers`/`peft`/`datasets` による Whisper LoRA 学習・アダプタ保存・マージ済み HF モデル保存 |
 | **`conversion`** | GGUF 自動変換チェックボックス・既存モデル変換ボタン・`convert` コマンド | HF Config→GGUF メタデータ/`GgmlHParams` 変換・GGUF/GGML テンソル名マッピング・FP16 対象判定・tokenizer.json 抽出 | 純 Python + `numpy` による `.safetensors` 読み込み・Slaney mel filterbank 生成・原子的 GGUF v3 (`.gguf`) / GGML (`.bin`) 書き出し（`pytorch_model.bin` 時のみ `torch` 遅延 import） |
+| **`ju_import`** | 「ju から取り込む」「ju データから新規作成」と確認のダイアログ・`import-ju` コマンド | `ju_manifest.jsonl` の行ごとの検証・`source_id` によるマージの計画（追加・文言の更新・飛ばす）・新しい `id` の採番 | 入力フォルダの境界検査つきの manifest・WAV の読み込み・音声のコピーと `project.json` の 1 回の原子的な書き込み（`updated_at` の確認、失敗時の後片付け） |
 | **`evaluation`** | 評価実行・CER 比較表表示 UI・`eval` コマンド | 文字起こしテキスト正規化（空白/句読点オプション）・レーベンシュタイン距離による CER 算出・比較集計 | HF Whisper パイプラインによる文字起こし推論・`eval_report.json` 保存 |
 
 ### 共通基盤（`src/seimon/shared/`）
@@ -101,7 +102,8 @@ seimon/
 │       │   ├── export/          # whisper_lora/ 出力・Colab ipynb 生成
 │       │   ├── training/        # ローカル Whisper LoRA 学習・マージ
 │       │   ├── conversion/      # HF Whisper → GGUF (.gguf) / GGML (.bin) 変換
-│       │   └── evaluation/      # 文字起こし・CER 計算・比較評価
+│       │   ├── evaluation/      # 文字起こし・CER 計算・比較評価
+│       │   └── ju_import/       # ju の書き出しフォルダの取り込み・マージ
 │       └── shared/              # errors, path_guard, clock, manifest_io
 └── tests/
     ├── test_architecture.py     # AST による依存方向検査（必須・軽量）

@@ -22,6 +22,7 @@
    * **ルート A（ローカル GPU: RTX 3090 等）**: GUI または `seimon train` で Whisper LoRA（PEFT）ファインチューニングを実行し、アダプタをマージした Hugging Face 形式モデルを保存する。
    * **ルート B（Google Colab）**: 出力された `whisper_lora/` フォルダを Google Drive の `MyDrive/whisper_lora/` にアップロードし、同梱の `train_colab.ipynb` を Colab 上で実行して学習・マージ保存を行う。
 5. **文字起こし・CER 評価**: 検証用データに対して文字起こし・CER（文字誤り率）を算出し、ベースモデルとファインチューニング後モデルの精度を比較する（GUI または `seimon eval`）。
+6. **ju で集めた発話の取り込み**: 音声入力アプリ ju が書き出したフォルダ（`ju_manifest.jsonl` + `audio/*.wav`）を、ju の発話 ID で重複を見分けてプロジェクトに取り込む（GUI または `seimon import-ju`。`docs/specs/002_ju_import.md`）。
 
 ## 3. スコープ定義
 

@@ -7,7 +7,7 @@
 | 用語 | 意味・制約 |
 | :---- | :---- |
 | **Project** | 1 つの台本と録音音声群・出力成果物を管理するローカル作業ディレクトリ。ルート直下の `project.json` を正本とする。 |
-| **Utterance** | 1 発話単位のデータ。ゼロ埋め 3 桁以上連番の `id`（`001`, `002`, ...、1000 件以上は桁数揃え）、正規化済みテキスト `text`、状態 `status`、音声相対パス `audio_relpath`、音声長 `duration_sec`、録音日時 `recorded_at`、録り直し回数 `retake_count` を持つ。 |
+| **Utterance** | 1 発話単位のデータ。ゼロ埋め 3 桁以上連番の `id`（`001`, `002`, ...、1000 件以上は桁数揃え）、正規化済みテキスト `text`、状態 `status`、音声相対パス `audio_relpath`、音声長 `duration_sec`、録音日時 `recorded_at`、録り直し回数 `retake_count`、取り込み元 `source_id`（ju から取り込んだ発話は `"ju:<ju の id>"`、台本の発話は `None`。値があるときだけ `project.json` に書き、プロジェクトの中で重複させない）を持つ。 |
 | **ScriptSource** | 入力台本ファイル（`.txt` / `.csv` / `.jsonl`）。UTF-8 必須。空行・`#` コメント行（`.txt` 時）を除外し、1 発話 1〜500 文字とする。 |
 | **AudioSpec** | Whisper 学習・推論の標準 WAV 仕様。サンプリングレート `16000` Hz、チャンネル数 `1`（モノラル）、サンプル幅 `2` バイト（16-bit signed PCM WAV）。長さは `0.2` 秒以上 `30.0` 秒以下（Whisper の 30 秒窓制約）。 |
 | **ExportBundle** | Google Colab / ローカル学習共通の自己完結データセット束（`whisper_lora/`）。`dataset/metadata.csv`, `dataset/audio/<id>.wav`, `train_config.json`, `train_colab.ipynb` で構成する。 |
