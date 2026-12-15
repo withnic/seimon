@@ -21,7 +21,7 @@
 - Core 層での名前・識別子入力（`project_name`, `language` 等） → 前後空白の `strip()` だけでなく、制御文字・改行・行区切り文字（`Cc` / `Zl` / `Zp` / BOM）の拒否、形式制約（`language` 等）、上限長チェックを Core で実施すること。
 
 ## OS 差異・テスト
-- Windows 環境でのルート外リンク脱出テスト → 権限不足で `os.symlink` が `OSError` になる場合はテストをスキップせず、ディレクトリジャンクション（`mklink /J`）等を使って本物のリンク経由の `SecurityBoundaryError` を検証すること。
+- Windows 環境でのルート外リンク脱出テスト → 権限不足で `os.symlink` が `OSError` になる場合はテストをスキップせず、ディレクトリジャンクション（`mklink /J`）等を使って本物のリンク経由の `SecurityBoundaryError` を検証すること。ファイル（manifest 等）へのリンクを確かめるテストでも、同じ名前のジャンクションをルート外のディレクトリに向けて代用する。
 
 ## ML・出力契約
 - Whisper + PEFT LoRA + `gradient_checkpointing=True` の学習設定 → `Seq2SeqTrainingArguments` に `gradient_checkpointing_kwargs={"use_reentrant": False}`（またはエンコーダ入力の勾配有効化）を指定すること（既定の `use_reentrant=True` では凍結モデルの入力が勾配を持たず `trainer.train()` 開始時に失敗するため）。

@@ -219,12 +219,21 @@ def test_symlinked_manifest_is_a_boundary_violation(tmp_path: Path) -> None:
     make_ju_export(outside, [manifest_line("a")])
     dataset = tmp_path / "ju"
     dataset.mkdir()
+    link = dataset / "ju_manifest.jsonl"
     try:
-        os.symlink(outside / "ju_manifest.jsonl", dataset / "ju_manifest.jsonl")
+        os.symlink(outside / "ju_manifest.jsonl", link)
     except OSError:
-        pytest.skip("Cannot create a file symlink in this environment")
-    with pytest.raises(SecurityBoundaryError):
-        JuImportRepository().prepare(new_empty_project("demo", "ja", NOW), dataset)
+        # Without symlink privilege on Windows, a junction named like the manifest is still a
+        # real link out of the dataset folder and must be rejected before it is read.
+        _make_link(link, outside, is_dir=True)
+    try:
+        with pytest.raises(SecurityBoundaryError):
+            JuImportRepository().prepare(new_empty_project("demo", "ja", NOW), dataset)
+    finally:
+        if link.is_symlink():
+            link.unlink()
+        elif link.exists():
+            link.rmdir()
 
 
 def test_apply_aborts_when_project_changed_after_planning(tmp_path: Path) -> None:
