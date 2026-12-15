@@ -32,6 +32,9 @@ from seimon.features.export.model import (
 )
 from seimon.features.export.repository import ExportRepository
 from seimon.features.export.service import build_export_plan
+from seimon.features.ju_import.model import ImportPlan
+from seimon.features.ju_import.repository import JuImportRepository
+from seimon.features.ju_import.service import new_empty_project
 from seimon.features.recording.repository import (
     AudioDevice,
     SoundDeviceAudioDevice,
@@ -266,7 +269,98 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional output path for eval_report.json (default: outputs/eval_report.json)",
     )
 
+    import_ju_parser = subparsers.add_parser(
+        "import-ju",
+        help="Import utterances from a ju dataset export folder (dry run unless --apply)",
+    )
+    import_ju_parser.add_argument("project_dir", help="Project directory to import into")
+    import_ju_parser.add_argument(
+        "ju_dataset_dir",
+        help="ju export folder containing ju_manifest.jsonl and audio/",
+    )
+    import_ju_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write the import (default: only show the plan)",
+    )
+    import_ju_parser.add_argument(
+        "--new",
+        action="store_true",
+        help="Create a new project in an empty or missing directory",
+    )
+    import_ju_parser.add_argument(
+        "--name",
+        default=None,
+        help="Project name for --new (required with --new)",
+    )
+    import_ju_parser.add_argument(
+        "--language",
+        default=None,
+        help="Language code for --new (default: ja)",
+    )
+
     return parser
+
+
+def _check_import_ju_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.new and args.name is None:
+        parser.error("import-ju: --new requires --name")
+    if not args.new and (args.name is not None or args.language is not None):
+        parser.error("import-ju: --name and --language can only be used with --new")
+
+
+_MAX_SHOWN_REJECTS = 20
+
+
+def _write_import_plan(plan: ImportPlan, out: TextIO) -> None:
+    out.write(
+        f"Plan: add={len(plan.add)}, update={len(plan.update)}, "
+        f"skip={len(plan.skip)}, reject={len(plan.reject)}\n"
+    )
+    for line_no, reason in plan.reject[:_MAX_SHOWN_REJECTS]:
+        out.write(f"  rejected line {line_no}: {reason}\n")
+    remaining = len(plan.reject) - _MAX_SHOWN_REJECTS
+    if remaining > 0:
+        out.write(f"  ... and {remaining} more rejected lines\n")
+
+
+def _handle_import_ju(args: argparse.Namespace, clock: Clock, out: TextIO) -> int:
+    project_dir = Path(args.project_dir)
+    dataset_dir = Path(args.ju_dataset_dir)
+    repo = JuImportRepository()
+
+    if args.new:
+        repo.check_new_project_dir(project_dir)
+        language = args.language if args.language is not None else "ja"
+        base = new_empty_project(args.name, language, clock.now_iso())
+    else:
+        base = ScriptRepository().load_project(project_dir)
+
+    prepared = repo.prepare(base, dataset_dir)
+    _write_import_plan(prepared.plan, out)
+
+    if not args.apply:
+        out.write("Dry run: nothing was written. Re-run with --apply to import.\n")
+        return 0
+
+    if args.new:
+        result = repo.create(project_dir, base, prepared, clock.now_iso())
+        out.write(
+            f"Created project '{result.project_name}' with "
+            f"{len(result.utterances)} imported utterances at {project_dir}\n"
+        )
+        return 0
+
+    if not prepared.plan.has_changes:
+        out.write("Nothing to import; the project was not changed.\n")
+        return 0
+
+    repo.apply(project_dir, base, prepared, clock.now_iso())
+    out.write(
+        f"Imported: added {len(prepared.plan.add)}, updated {len(prepared.plan.update)}.\n"
+        "If this project is open in the GUI, reopen it before saving anything there.\n"
+    )
+    return 0
 
 
 def _handle_init(args: argparse.Namespace, clock: Clock, out: TextIO) -> int:
@@ -684,6 +778,9 @@ def run_cli(
             return _handle_convert(args, active_converter, stdout)
         if args.command == "eval":
             return _handle_eval(args, active_clock, active_transcriber, stdout)
+        if args.command == "import-ju":
+            _check_import_ju_args(parser, args)
+            return _handle_import_ju(args, active_clock, stdout)
         parser.print_help(file=stdout)
         return 0
     except SeimonError as exc:

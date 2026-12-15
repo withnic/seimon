@@ -38,6 +38,7 @@ class Utterance:
     duration_sec: float | None = None
     recorded_at: str | None = None
     retake_count: int = 0
+    source_id: str | None = None
 
 
 @dataclass

@@ -5,7 +5,7 @@ import json
 import math
 import re
 import unicodedata
-from typing import Any
+from typing import Any, TypeGuard
 
 from seimon.features.script.model import (
     MAX_LANGUAGE_LENGTH,
@@ -28,6 +28,33 @@ _SUPPORTED_EXTENSIONS = frozenset({".txt", ".csv", ".jsonl"})
 _DISALLOWED_NAME_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
 _UTTERANCE_ID_RE = re.compile(r"[0-9]{3,}")
 _LANGUAGE_RE = re.compile(r"[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{1,8})?")
+_JU_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+JU_SOURCE_PREFIX = "ju:"
+
+
+def is_valid_ju_id(raw: object) -> TypeGuard[str]:
+    """Return True if raw is an ASCII ju ID (1-64 chars) that is not a Windows reserved name."""
+    return (
+        isinstance(raw, str)
+        and _JU_ID_RE.fullmatch(raw) is not None
+        and raw.upper() not in _WINDOWS_RESERVED_NAMES
+    )
+
+
+def validate_source_id(raw: object) -> str:
+    """Validate an utterance source_id of the form 'ju:<ju id>'."""
+    if not isinstance(raw, str):
+        raise ValidationError(f"source_id must be a string, got {raw!r}")
+    if not raw.startswith(JU_SOURCE_PREFIX):
+        raise ValidationError(f"source_id must start with {JU_SOURCE_PREFIX!r}: {raw!r}")
+    if not is_valid_ju_id(raw[len(JU_SOURCE_PREFIX) :]):
+        raise ValidationError(f"source_id has an invalid ju ID: {raw!r}")
+    return raw
 
 
 def validate_utterance_id(raw: str) -> str:
@@ -79,7 +106,7 @@ def validate_project_name(raw: str) -> str:
     return cleaned
 
 
-def _split_lines(content: str) -> list[str]:
+def split_lines(content: str) -> list[str]:
     """Split text strictly on LF/CRLF/CR without splitting on U+2028 or other Unicode separators."""
     return content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
@@ -123,7 +150,7 @@ def parse_script(content: str, ext: str) -> list[str]:
 
 def _parse_txt(content: str) -> list[str]:
     texts: list[str] = []
-    for raw_line in _split_lines(content):
+    for raw_line in split_lines(content):
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -132,7 +159,7 @@ def _parse_txt(content: str) -> list[str]:
 
 
 def _parse_csv(content: str) -> list[str]:
-    lines = _split_lines(content)
+    lines = split_lines(content)
     if lines and lines[-1] == "":
         lines = lines[:-1]
     reader = csv.DictReader([line + "\n" for line in lines])
@@ -171,7 +198,7 @@ def _reject_json_constant(token: str) -> Any:
 
 def _parse_jsonl(content: str) -> list[str]:
     texts: list[str] = []
-    for line_no, raw_line in enumerate(_split_lines(content), start=1):
+    for line_no, raw_line in enumerate(split_lines(content), start=1):
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -268,19 +295,23 @@ def project_to_dict(project: Project) -> dict[str, Any]:
             "channels": project.audio_spec.channels,
             "sample_width_bytes": project.audio_spec.sample_width_bytes,
         },
-        "utterances": [
-            {
-                "id": u.id,
-                "text": u.text,
-                "status": u.status.value,
-                "audio_relpath": u.audio_relpath,
-                "duration_sec": u.duration_sec,
-                "recorded_at": u.recorded_at,
-                "retake_count": u.retake_count,
-            }
-            for u in project.utterances
-        ],
+        "utterances": [_utterance_to_dict(u) for u in project.utterances],
     }
+
+
+def _utterance_to_dict(utterance: Utterance) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": utterance.id,
+        "text": utterance.text,
+        "status": utterance.status.value,
+        "audio_relpath": utterance.audio_relpath,
+        "duration_sec": utterance.duration_sec,
+        "recorded_at": utterance.recorded_at,
+        "retake_count": utterance.retake_count,
+    }
+    if utterance.source_id is not None:
+        item["source_id"] = utterance.source_id
+    return item
 
 
 def _require_non_empty_str(obj: dict[str, Any], key: str) -> str:
@@ -337,6 +368,7 @@ def project_from_dict(data: dict[str, Any]) -> Project:
 
     utterances: list[Utterance] = []
     seen_ids: set[str] = set()
+    seen_source_ids: set[str] = set()
     for idx, item in enumerate(raw_utterances):
         if not isinstance(item, dict):
             raise ValidationError(f"Utterance entry at index {idx} must be an object")
@@ -410,6 +442,16 @@ def project_from_dict(data: dict[str, Any]) -> Project:
                 "audio_relpath, duration_sec, and recorded_at"
             )
 
+        source_id: str | None = None
+        if "source_id" in item:
+            try:
+                source_id = validate_source_id(item["source_id"])
+            except ValidationError as exc:
+                raise ValidationError(f"Utterance '{utterance_id}': {exc}") from exc
+            if source_id in seen_source_ids:
+                raise ValidationError(f"Duplicate source_id: {source_id!r}")
+            seen_source_ids.add(source_id)
+
         utterances.append(
             Utterance(
                 id=utterance_id,
@@ -419,6 +461,7 @@ def project_from_dict(data: dict[str, Any]) -> Project:
                 duration_sec=duration_sec,
                 recorded_at=recorded_at,
                 retake_count=retake_count,
+                source_id=source_id,
             )
         )
 

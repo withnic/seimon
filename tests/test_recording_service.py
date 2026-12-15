@@ -175,3 +175,23 @@ def test_resolve_session_utterances_default_resume_skips_non_pending_in_middle()
 
     resumed = resolve_session_utterances(project)
     assert [u.id for u in resumed] == ["001", "004"]
+
+
+def test_source_id_is_preserved_by_retake_skip_and_discard() -> None:
+    clock = FakeClock()
+    project = create_project(["imported"], "demo", "ja", clock)
+    utterance = project.utterances[0]
+    utterance.source_id = "ju:rec-1"
+    meta = validate_audio_buffer(AudioBuffer(pcm_bytes=_make_pcm_bytes(1.0)))
+
+    commit_recording(project, utterance.id, meta, clock)
+    commit_recording(project, utterance.id, meta, clock)
+    assert utterance.retake_count == 1
+    assert utterance.source_id == "ju:rec-1"
+
+    mark_skipped(project, utterance.id, clock)
+    assert utterance.source_id == "ju:rec-1"
+
+    discard_recording(project, utterance.id, clock)
+    assert utterance.status == UtteranceStatus.PENDING
+    assert utterance.source_id == "ju:rec-1"

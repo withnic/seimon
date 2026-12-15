@@ -315,3 +315,44 @@ def test_parse_jsonl_rejects_oversized_integer_digits() -> None:
     huge_int_jsonl = f'{{"text": "a", "n": {"1" * 5000}}}\n'
     with pytest.raises(ValidationError):
         parse_script(huge_int_jsonl, ".jsonl")
+
+
+def _base_manifest_dict() -> dict:
+    project = create_project(["one", "two"], "demo", "ja", FakeClock())
+    return project_to_dict(project)
+
+
+def test_source_id_absent_is_not_written_and_roundtrips_unchanged() -> None:
+    data = _base_manifest_dict()
+    assert all("source_id" not in u for u in data["utterances"])
+    project = project_from_dict(data)
+    assert all(u.source_id is None for u in project.utterances)
+    assert project_to_dict(project) == data
+
+
+def test_source_id_roundtrips_when_present() -> None:
+    data = _base_manifest_dict()
+    data["utterances"][0]["source_id"] = "ju:rec-1765170000000_3"
+    project = project_from_dict(data)
+    assert project.utterances[0].source_id == "ju:rec-1765170000000_3"
+    assert project.utterances[1].source_id is None
+    assert project_to_dict(project) == data
+
+
+@pytest.mark.parametrize(
+    "bad_source_id",
+    [None, 123, "", "rec-1", "hf:rec-1", "ju:", "ju:bad id", "ju:con", "ju:" + "a" * 65, "ju:あ"],
+)
+def test_project_from_dict_rejects_invalid_source_id(bad_source_id: object) -> None:
+    data = _base_manifest_dict()
+    data["utterances"][0]["source_id"] = bad_source_id
+    with pytest.raises(ValidationError):
+        project_from_dict(data)
+
+
+def test_project_from_dict_rejects_duplicate_source_id() -> None:
+    data = _base_manifest_dict()
+    data["utterances"][0]["source_id"] = "ju:a1"
+    data["utterances"][1]["source_id"] = "ju:a1"
+    with pytest.raises(ValidationError, match="Duplicate source_id"):
+        project_from_dict(data)
