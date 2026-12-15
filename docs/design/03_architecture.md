@@ -82,7 +82,8 @@ seimon/
 │   ├── prompts/
 │   └── specs/
 │       ├── README.md
-│       └── 001_initial_mvp.md
+│       ├── 001_initial_mvp.md
+│       └── 002_ju_import.md
 ├── prompts/
 │   ├── README.md
 │   ├── phase0.md
@@ -116,6 +117,8 @@ seimon/
   * プロジェクト内の音声読み書き・削除・エクスポート出力・モデル保存はすべて `shared/path_guard.py` 経由でベースディレクトリ配下であることを検証する。
   * 読み込み専用ユーザー指定ファイル（入力台本・外部参照 JSON）も、存在チェック・UTF-8 検証・サイズ上限チェック（例: 台本 10MB 上限）を通して読み込む。
   * シンボリックリンクによるルート外脱出および `..` による親ディレクトリ参照を拒否する。
+  * ju の書き出しフォルダ（`import-ju`）は読み込み専用の入力として扱い、manifest は `resolve_guarded_child`、音声は `file_name == "audio/<id>.wav"` の完全一致と `WavRepository.read_wav` の境界検査を通して読む。プロジェクトへの書き込みは `write_wav_atomic`（書き先が存在しないことを先に確認。`os.replace` で既存を置き換えるため）と `write_json_atomic` 1 回に限る。
+  * GUI のコントローラはメモリ上の `Project` を保存するため、`project.json` を変える処理（ju の取り込みなど）は、GUI ではディスクから読み直した内容に対して行い、反映後にコントローラの `Project` を置き換える。GUI で開いているプロジェクトへの CLI からの並行書き込みは保護しない（利用者が開き直す）。
   * `train_colab.ipynb` 生成時は `drive_root` 等をバリデーションのうえ `json.dumps()` で埋め込み、生文字列補間によるコードインジェクションを防止する。
 * **OS / Colab 環境差異**:
   * Windows のパス区切り `\` が `metadata.csv` や `project.json` に混入しないよう、相対パス記録は必ず `.as_posix()` で `/` に統一する。

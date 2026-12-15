@@ -68,10 +68,22 @@
       "duration_sec": null,
       "recorded_at": null,
       "retake_count": 0
+    },
+    {
+      "id": "003",
+      "text": "ju で取り込んだ発話です。",
+      "status": "recorded",
+      "audio_relpath": "audio/003.wav",
+      "duration_sec": 1.92,
+      "recorded_at": "2026-12-14T03:20:00Z",
+      "retake_count": 0,
+      "source_id": "ju:rec-1765170000000-3"
     }
   ]
 }
 ```
+
+* `source_id` は値があるときだけ書く（台本の発話には項目がない）。項目のない既存の `project.json` はそのまま読め、`version` は `1` のまま。
 
 ### 2.3 エクスポート束 `whisper_lora/` の構造
 
@@ -183,6 +195,8 @@ whisper_lora/
   * 発話数 0 件の台本、ID 重複、許可外拡張子の台本。
   * 既存 `project.json` があるディレクトリへの `init` 上書き実行（`ValidationError` 終了コード `1` で拒否）。
   * `project.json` 読み込み時は `version == 1`・`language` 形式・発話 `id` 形式・ID 重複・不正 `status`・`status` と付随フィールドの整合（`recorded` は `audio_relpath`/`duration_sec`/`recorded_at` 非 null 必須、`pending` はすべて null 必須）・`audio_relpath` の `path_guard` 境界検証を実施する（スキーマ・形式破損は終了コード `1`、パス境界違反は終了コード `3`）。
+  * `source_id` は `ju:` + ju の ID（`^[A-Za-z0-9_-]{1,64}$`）の文字列で、プロジェクトの中で重複させない（違反は終了コード `1`）。録り直し・スキップ・破棄では変えない。
+  * ju の取り込み（`import-ju`）: manifest `ju_manifest.jsonl` は入力フォルダ直下のリンクでないファイル・50 MB 以下・UTF-8。各行は `source == "ju"`・`id` の形式（Windows の予約名を除く）・`file_name == "audio/<id>.wav"` の完全一致・正規化後 1〜500 文字の `transcription`・タイムゾーンつきの `recorded_at` を満たし、音声は AudioSpec と 0.2〜30.0 秒（PCM の実長）を満たすこと。違反は **その行だけ** 拒否して理由を表示する。反映の直前に `project.json` を読み直して計画時の内容と比べ（`updated_at` は秒単位なので内容で比べる）、書き先の WAV がすでにあれば中止する。音声か `project.json` の書き込みに失敗したら、その回に書いた音声を消す。
   * `drive_root` は `/` 始まりの非空 POSIX パスとし、制御文字・NUL バイト・`..` セグメントを禁止する。
   * エクスポート時に録音済み発話が 2 件未満（`train` と `validation` を各 1 件以上確保できないためエラーとする）。
   * CSV 出力における数式インジェクション対策は不要（学習用書き起こし本文を改変すると正解ラベルが壊れるため、書き起こし本文は改変せず標準 CSV エスケープのみ行う）。ただし `file_name` には `audio/<id>.wav` 以外の文字列を許可しない。

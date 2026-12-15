@@ -30,7 +30,8 @@
 | :---- | :---- | :---- |
 | **In-Scope** | 台本管理 | `.txt`（1 行 1 発話、`#` コメント・空行無視）、`.csv`、`.jsonl` の取り込みと発話単位 ID 採番（`001`〜）、進捗永続化（`project.json`） |
 |  | デスクトップ GUI | Python 標準 `tkinter` による画面操作（台本読み込み、セリフ一覧・状態表示、録音開始/停止、再生確認、選択発話の個別録り直し、エクスポート、ローカル学習・評価の起動とログ表示） |
-|  | 補助 CLI | `python -m seimon`（引数なしで GUI 起動、`gui` / `init` / `status` / `record` / `export` / `train` / `convert` / `eval` サブコマンド） |
+|  | 補助 CLI | `python -m seimon`（引数なしで GUI 起動、`gui` / `init` / `status` / `record` / `export` / `train` / `convert` / `eval` / `import-ju` サブコマンド） |
+|  | ju の取り込み | 音声入力アプリ ju の書き出しフォルダ（`ju_manifest.jsonl` + `audio/<id>.wav`）を、ju の ID で重複を見分けて既存のプロジェクトへマージ、または新しいプロジェクトとして作成（確認してから反映。`docs/specs/002_ju_import.md`） |
 |  | 録音・再生 | 16kHz / モノラル / 16-bit signed PCM WAV の録音・再生・原子的ファイル置換（`sounddevice` + 標準 `wave`） |
 |  | Colab エクスポート | `whisper_lora/` 出力（`dataset/metadata.csv`, `dataset/audio/<id>.wav`, `train_config.json`, `train_colab.ipynb`） |
 |  | ローカル学習 | Whisper（デフォルト `openai/whisper-large-v3-turbo`）の LoRA（PEFT）ファインチューニング（RTX 3090 24GB 向け `bf16`/`fp16` + gradient checkpointing）とマージ済み HF モデル保存 |
