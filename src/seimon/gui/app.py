@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from seimon.features.evaluation.model import DEFAULT_EVAL_MODEL_RELPATH
+from seimon.features.ju_import.model import ImportPlan
 from seimon.features.recording.model import AudioDeviceInfo
 from seimon.features.script.model import Utterance, UtteranceStatus
 from seimon.features.training.model import (
@@ -14,7 +15,7 @@ from seimon.features.training.model import (
     DEFAULT_NUM_TRAIN_EPOCHS,
 )
 from seimon.features.training.service import describe_preset_summary
-from seimon.gui.controller import GuiController
+from seimon.gui.controller import GuiController, JuImportRequest
 from seimon.shared.errors import SeimonError
 
 _STATUS_LABELS: dict[UtteranceStatus, str] = {
@@ -46,6 +47,29 @@ def _excerpt_text(text: str, max_chars: int = 36) -> str:
     if len(text) <= max_chars:
         return text
     return f"{text[: max_chars - 1]}…"
+
+
+_MAX_SHOWN_JU_REJECTS = 20
+
+
+def _format_ju_plan_text(plan: ImportPlan, *, is_new_project: bool) -> str:
+    lines = [
+        f"追加: {len(plan.add)} 件",
+        f"文字の更新: {len(plan.update)} 件",
+        f"変更なし: {len(plan.skip)} 件",
+        f"取り込めない行: {len(plan.reject)} 件",
+    ]
+    if is_new_project:
+        lines = [lines[0], lines[3]]
+    if plan.reject:
+        lines.append("")
+        lines.append("取り込めない理由:")
+        for line_no, reason in plan.reject[:_MAX_SHOWN_JU_REJECTS]:
+            lines.append(f"  {line_no} 行目: {reason}")
+        remaining = len(plan.reject) - _MAX_SHOWN_JU_REJECTS
+        if remaining > 0:
+            lines.append(f"  ほか {remaining} 件")
+    return "\n".join(lines)
 
 
 def _format_eval_summary_lines(report: Any) -> list[str]:
@@ -100,12 +124,13 @@ class SeimonApp:
         initial_project_dir: Path | None = None,
     ) -> None:
         import tkinter as tk
-        from tkinter import filedialog, messagebox, ttk
+        from tkinter import filedialog, messagebox, simpledialog, ttk
 
         self._tk = tk
         self._ttk = ttk
         self._filedialog = filedialog
         self._messagebox = messagebox
+        self._simpledialog = simpledialog
         self._root = root
         self._destroyed = False
         self._closing = False
@@ -166,7 +191,7 @@ class SeimonApp:
 
         toolbar = ttk.Frame(self._root, padding=(10, 8))
         toolbar.grid(row=0, column=0, sticky="ew")
-        toolbar.columnconfigure(3, weight=1)
+        toolbar.columnconfigure(5, weight=1)
 
         self._btn_new = ttk.Button(
             toolbar,
@@ -187,11 +212,25 @@ class SeimonApp:
             text="whisper_lora/ エクスポート",
             command=self._handle_export_bundle,
         )
-        self._btn_export.grid(row=0, column=2, padx=(0, 12))
+        self._btn_export.grid(row=0, column=2, padx=(0, 6))
+
+        self._btn_import_ju = ttk.Button(
+            toolbar,
+            text="ju から取り込む",
+            command=self._handle_import_ju,
+        )
+        self._btn_import_ju.grid(row=0, column=3, padx=(0, 6))
+
+        self._btn_new_from_ju = ttk.Button(
+            toolbar,
+            text="ju データから新規作成",
+            command=self._handle_new_project_from_ju,
+        )
+        self._btn_new_from_ju.grid(row=0, column=4, padx=(0, 12))
 
         self._project_var = tk.StringVar(value="プロジェクト未読み込み")
         ttk.Label(toolbar, textvariable=self._project_var, anchor="w").grid(
-            row=0, column=3, sticky="ew"
+            row=0, column=5, sticky="ew"
         )
 
         device_bar = ttk.Frame(self._root, padding=(10, 0, 10, 6))
@@ -247,7 +286,7 @@ class SeimonApp:
         self._progress = ttk.Progressbar(left_frame, mode="determinate", maximum=1, value=0)
         self._progress.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
 
-        columns = ("id", "status", "duration", "retakes", "text")
+        columns = ("id", "source", "status", "duration", "retakes", "text")
         self._tree = ttk.Treeview(
             left_frame,
             columns=columns,
@@ -255,11 +294,13 @@ class SeimonApp:
             selectmode="browse",
         )
         self._tree.heading("id", text="ID")
+        self._tree.heading("source", text="由来")
         self._tree.heading("status", text="状態")
         self._tree.heading("duration", text="秒数")
         self._tree.heading("retakes", text="リテイク")
         self._tree.heading("text", text="セリフ抜粋")
         self._tree.column("id", width=55, anchor="center", stretch=False)
+        self._tree.column("source", width=40, anchor="center", stretch=False)
         self._tree.column("status", width=75, anchor="center", stretch=False)
         self._tree.column("duration", width=65, anchor="e", stretch=False)
         self._tree.column("retakes", width=65, anchor="e", stretch=False)
@@ -701,6 +742,7 @@ class SeimonApp:
                 dur_str = f"{u.duration_sec:.2f}s" if u.duration_sec is not None else "-"
                 values = (
                     u.id,
+                    "ju" if u.source_id is not None else "",
                     _STATUS_LABELS.get(u.status, u.status.value),
                     dur_str,
                     str(u.retake_count),
@@ -735,6 +777,8 @@ class SeimonApp:
         self._btn_new.configure(state=tk.DISABLED if blocked else tk.NORMAL)
         self._btn_open.configure(state=tk.DISABLED if blocked else tk.NORMAL)
         self._btn_export.configure(state=tk.NORMAL if idle_with_project else tk.DISABLED)
+        self._btn_import_ju.configure(state=tk.NORMAL if idle_with_project else tk.DISABLED)
+        self._btn_new_from_ju.configure(state=tk.DISABLED if blocked else tk.NORMAL)
 
         if is_recording:
             self._btn_record.configure(
@@ -958,6 +1002,119 @@ class SeimonApp:
                 f"(train={res.train_count}, validation={res.validation_count})",
             ),
         )
+
+    def _handle_import_ju(self) -> None:
+        ju_dir = self._filedialog.askdirectory(
+            parent=self._root,
+            title="ju で書き出したフォルダ（ju_manifest.jsonl があるフォルダ）を選択",
+        )
+        if not ju_dir:
+            return
+        self._run_async(
+            "ju から取り込む",
+            lambda: self._controller.plan_ju_import(ju_dir),
+            on_success=self._confirm_ju_import,
+        )
+
+    def _handle_new_project_from_ju(self) -> None:
+        ju_dir = self._filedialog.askdirectory(
+            parent=self._root,
+            title="ju で書き出したフォルダ（ju_manifest.jsonl があるフォルダ）を選択",
+        )
+        if not ju_dir:
+            return
+        project_dir = self._filedialog.askdirectory(
+            parent=self._root,
+            title="新しいプロジェクトのフォルダを選択（空のフォルダ）",
+        )
+        if not project_dir:
+            return
+        name = self._simpledialog.askstring(
+            "ju データから新規作成",
+            "プロジェクト名:",
+            initialvalue=Path(project_dir).name,
+            parent=self._root,
+        )
+        if name is None:
+            return
+        language = self._simpledialog.askstring(
+            "ju データから新規作成",
+            "言語コード（例: ja）:",
+            initialvalue="ja",
+            parent=self._root,
+        )
+        if language is None:
+            return
+        self._run_async(
+            "ju データから新規作成",
+            lambda: self._controller.plan_new_project_from_ju(project_dir, ju_dir, name, language),
+            on_success=self._confirm_ju_import,
+        )
+
+    def _confirm_ju_import(self, request: JuImportRequest) -> None:
+        if self._destroyed or self._closing:
+            return
+        self._refresh_ui()
+        plan = request.plan
+        title = "ju データから新規作成" if request.is_new_project else "ju から取り込む"
+        summary = _format_ju_plan_text(plan, is_new_project=request.is_new_project)
+
+        if request.is_new_project and not plan.add:
+            self._show_info(title, f"{summary}\n\n取り込める発話がないため、作成しません。")
+            return
+        if not request.is_new_project and not plan.has_changes:
+            self._show_info(title, f"{summary}\n\n取り込む変更はありません。")
+            return
+
+        if request.is_new_project:
+            question = f"{request.project_dir} に新しいプロジェクトを作成して取り込みますか？"
+        else:
+            question = "この内容でプロジェクトに取り込みますか？"
+        if not self._ask_confirm(title, f"{summary}\n\n{question}", ok_label="取り込む"):
+            self._append_log("[INFO] ju からの取り込みを取り消しました。")
+            return
+
+        self._run_async(
+            title,
+            lambda: self._controller.apply_ju_import(request),
+            on_success=lambda project: self._show_info(
+                f"{title}完了",
+                f"取り込みが完了しました: 追加 {len(plan.add)} 件 / "
+                f"更新 {len(plan.update)} 件\n発話数: {len(project.utterances)} 件",
+            ),
+        )
+
+    def _ask_confirm(self, title: str, message: str, *, ok_label: str) -> bool:
+        tk = self._tk
+        ttk = self._ttk
+        dialog = tk.Toplevel(self._root)
+        dialog.title(title)
+        dialog.transient(self._root)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(0, weight=1)
+
+        text = tk.Text(dialog, wrap=tk.WORD, width=72, height=16, padx=8, pady=8)
+        text.insert("1.0", message)
+        text.configure(state=tk.DISABLED)
+        text.grid(row=0, column=0, sticky="nsew", padx=10, pady=(10, 6))
+        scroll = ttk.Scrollbar(dialog, orient=tk.VERTICAL, command=text.yview)
+        scroll.grid(row=0, column=1, sticky="ns", pady=(10, 6))
+        text.configure(yscrollcommand=scroll.set)
+
+        answer = {"ok": False}
+
+        def _ok() -> None:
+            answer["ok"] = True
+            dialog.destroy()
+
+        buttons = ttk.Frame(dialog, padding=(10, 0, 10, 10))
+        buttons.grid(row=1, column=0, columnspan=2, sticky="e")
+        ttk.Button(buttons, text=ok_label, command=_ok).grid(row=0, column=0, padx=(0, 6))
+        ttk.Button(buttons, text="キャンセル", command=dialog.destroy).grid(row=0, column=1)
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.grab_set()
+        self._root.wait_window(dialog)
+        return answer["ok"]
 
     def _handle_toggle_record(self) -> None:
         if self._controller.is_busy:

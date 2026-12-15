@@ -2,7 +2,7 @@
 
 import threading
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +32,9 @@ from seimon.features.export.model import (
 )
 from seimon.features.export.repository import ExportRepository
 from seimon.features.export.service import build_export_plan
+from seimon.features.ju_import.model import ImportPlan
+from seimon.features.ju_import.repository import JuImportRepository, PreparedImport
+from seimon.features.ju_import.service import new_empty_project
 from seimon.features.recording.model import AudioDeviceInfo, RecordingOutcome
 from seimon.features.recording.repository import (
     AudioDevice,
@@ -79,6 +82,21 @@ def _pick_initial_utterance_id(project: Project) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class JuImportRequest:
+    """A ju import plan prepared by the controller, waiting for the user's confirmation."""
+
+    project_dir: Path
+    base: Project
+    prepared: PreparedImport
+    is_new_project: bool
+
+    @property
+    def plan(self) -> ImportPlan:
+        """The merge plan (add / update / skip / reject)."""
+        return self.prepared.plan
+
+
 class GuiController:
     """State coordinator and facade for the seimon desktop GUI without tkinter dependencies."""
 
@@ -93,6 +111,7 @@ class GuiController:
         trainer_backend: TrainerBackend | None = None,
         transcriber_backend: TranscriberBackend | None = None,
         converter_backend: ConverterBackend | None = None,
+        ju_import_repo: JuImportRepository | None = None,
         train_runner: Callable[..., Any] | None = None,
         eval_runner: Callable[..., Any] | None = None,
         convert_runner: Callable[..., Any] | None = None,
@@ -120,6 +139,11 @@ class GuiController:
         )
         self._converter_backend: ConverterBackend = (
             converter_backend if converter_backend is not None else GgmlWhisperConverter()
+        )
+        self._ju_import_repo: JuImportRepository = (
+            ju_import_repo
+            if ju_import_repo is not None
+            else JuImportRepository(wav_repo=self._wav_repo, script_repo=self._script_repo)
         )
         self._train_runner = train_runner
         self._eval_runner = eval_runner
@@ -450,6 +474,123 @@ class GuiController:
             with self._lock:
                 self._is_busy = False
             self._notify_state_change()
+
+    def plan_ju_import(self, ju_dir: str | Path) -> JuImportRequest:
+        """Plan importing a ju export into the open project, re-reading project.json from disk."""
+        with self._lock:
+            _, project_dir = self._require_project_idle()
+            self._is_busy = True
+        self._notify_state_change()
+
+        try:
+            base = self._script_repo.load_project(project_dir)
+            prepared = self._ju_import_repo.prepare(base, Path(ju_dir))
+            plan = prepared.plan
+            self._emit_log(
+                f"ju import plan: add={len(plan.add)}, update={len(plan.update)}, "
+                f"skip={len(plan.skip)}, reject={len(plan.reject)}"
+            )
+            return JuImportRequest(
+                project_dir=project_dir,
+                base=base,
+                prepared=prepared,
+                is_new_project=False,
+            )
+        finally:
+            with self._lock:
+                self._is_busy = False
+            self._notify_state_change()
+
+    def plan_new_project_from_ju(
+        self,
+        project_dir: str | Path,
+        ju_dir: str | Path,
+        name: str,
+        language: str = "ja",
+    ) -> JuImportRequest:
+        """Plan creating a new project that contains only the utterances of a ju export."""
+        with self._lock:
+            self._guard_idle()
+            self._is_busy = True
+        self._notify_state_change()
+
+        try:
+            project_dir_path = Path(project_dir)
+            self._ju_import_repo.check_new_project_dir(project_dir_path)
+            base = new_empty_project(name, language, self._clock.now_iso())
+            prepared = self._ju_import_repo.prepare(base, Path(ju_dir))
+            plan = prepared.plan
+            self._emit_log(
+                f"ju new project plan: add={len(plan.add)}, skip={len(plan.skip)}, "
+                f"reject={len(plan.reject)}"
+            )
+            return JuImportRequest(
+                project_dir=project_dir_path,
+                base=base,
+                prepared=prepared,
+                is_new_project=True,
+            )
+        finally:
+            with self._lock:
+                self._is_busy = False
+            self._notify_state_change()
+
+    def apply_ju_import(self, request: JuImportRequest) -> Project:
+        """Write a confirmed ju import plan and replace the controller's project with the result."""
+        with self._lock:
+            self._guard_idle()
+            if not request.is_new_project and request.project_dir != self._project_dir:
+                raise ValidationError(
+                    "The open project changed after planning; import from ju again"
+                )
+            self._is_busy = True
+        self._notify_state_change()
+
+        try:
+            plan = request.plan
+            if request.is_new_project:
+                result = self._ju_import_repo.create(
+                    request.project_dir, request.base, request.prepared, self._clock.now_iso()
+                )
+            else:
+                result = self._ju_import_repo.apply(
+                    request.project_dir, request.base, request.prepared, self._clock.now_iso()
+                )
+
+            with self._lock:
+                previous_id = self._selected_utterance_id if not request.is_new_project else None
+                self._project = result
+                self._project_dir = request.project_dir
+                if previous_id is not None and any(u.id == previous_id for u in result.utterances):
+                    self._selected_utterance_id = previous_id
+                else:
+                    self._selected_utterance_id = _pick_initial_utterance_id(result)
+
+            if request.is_new_project:
+                self._emit_log(
+                    f"Created project '{result.project_name}' from ju "
+                    f"({len(result.utterances)} utterances) at {request.project_dir}"
+                )
+            else:
+                self._emit_log(
+                    f"Imported from ju: added {len(plan.add)}, updated {len(plan.update)}"
+                )
+            return result
+        finally:
+            with self._lock:
+                self._is_busy = False
+            self._notify_state_change()
+
+    def create_project_from_ju(
+        self,
+        project_dir: str | Path,
+        ju_dir: str | Path,
+        name: str,
+        language: str = "ja",
+    ) -> Project:
+        """Create a new project from a ju export without a confirmation step and open it."""
+        request = self.plan_new_project_from_ju(project_dir, ju_dir, name, language)
+        return self.apply_ju_import(request)
 
     def select_utterance(self, utterance_id: str) -> Utterance:
         """Select a specific utterance by ID."""

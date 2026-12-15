@@ -6,10 +6,13 @@ import threading
 from pathlib import Path
 
 import pytest
+from ju_export_helpers import make_ju_export, manifest_line
 
+from seimon.features.ju_import.repository import JuImportRepository
 from seimon.features.recording.model import AudioBuffer, AudioDeviceInfo, SessionAction
 from seimon.features.recording.repository import WavRepository
 from seimon.features.script.model import AudioSpec, UtteranceStatus
+from seimon.features.script.repository import ScriptRepository
 from seimon.gui.controller import GuiController
 from seimon.shared.errors import AudioDeviceError, ValidationError
 
@@ -664,3 +667,148 @@ def test_gui_controller_auto_tune_training_and_ai_consultation_report(tmp_path: 
         samples=[EvalSample("001", "audio/001.wav", "a", "a", 0.0)],
     )
     assert isinstance(dummy, EvalReport)
+
+
+# ---- ju import -------------------------------------------------------------------------
+
+
+def _ju_export(root: Path, ids: list[str]) -> Path:
+    return make_ju_export(root, [manifest_line(ju_id) for ju_id in ids])
+
+
+def test_gui_controller_rejects_ju_import_while_recording(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("一発話目\n", encoding="utf-8")
+    project_dir = tmp_path / "project"
+    ju_dir = _ju_export(tmp_path / "ju", ["a1"])
+    controller = GuiController(clock=FakeClock(), audio_device=FakeAudioDevice([_pcm(1.0)]))
+    controller.create_project_from_script(project_dir, script_file)
+
+    controller.start_recording()
+    with pytest.raises(ValidationError, match="recording"):
+        controller.plan_ju_import(ju_dir)
+    with pytest.raises(ValidationError, match="recording"):
+        controller.create_project_from_ju(tmp_path / "new", ju_dir, "new")
+    controller.cancel_recording_if_active()
+
+    request = controller.plan_ju_import(ju_dir)
+    controller.start_recording()
+    with pytest.raises(ValidationError, match="recording"):
+        controller.apply_ju_import(request)
+    controller.cancel_recording_if_active()
+    assert not (tmp_path / "new").exists()
+    assert len(json.loads((project_dir / "project.json").read_text("utf-8"))["utterances"]) == 1
+
+
+def test_gui_controller_requires_open_project_for_ju_import(tmp_path: Path) -> None:
+    ju_dir = _ju_export(tmp_path / "ju", ["a1"])
+    controller = GuiController(clock=FakeClock(), audio_device=FakeAudioDevice([_pcm(1.0)]))
+    with pytest.raises(ValidationError, match="No project"):
+        controller.plan_ju_import(ju_dir)
+    assert controller.is_busy is False
+
+
+def test_gui_controller_ju_import_replaces_project_and_keeps_selection(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("一発話目\n二発話目\n", encoding="utf-8")
+    project_dir = tmp_path / "project"
+    ju_dir = _ju_export(tmp_path / "ju", ["a1", "a2"])
+    controller = GuiController(clock=FakeClock(), audio_device=FakeAudioDevice([_pcm(1.0)]))
+    controller.create_project_from_script(project_dir, script_file)
+    controller.select_utterance("002")
+    before = controller.project
+
+    request = controller.plan_ju_import(ju_dir)
+    assert len(request.plan.add) == 2
+    assert controller.is_busy is False
+    result = controller.apply_ju_import(request)
+
+    assert controller.project is result
+    assert controller.project is not before
+    assert [u.id for u in result.utterances] == ["001", "002", "003", "004"]
+    assert [u.source_id for u in result.utterances[2:]] == ["ju:a1", "ju:a2"]
+    assert controller.selected_utterance_id == "002"
+    summary = controller.get_summary()
+    assert summary is not None and summary.total == 4 and summary.recorded == 2
+    assert (project_dir / "audio" / "003.wav").is_file()
+
+    # Saving afterwards (skip) must keep the imported utterances on disk.
+    controller.skip_selected()
+    saved = json.loads((project_dir / "project.json").read_text("utf-8"))
+    assert len(saved["utterances"]) == 4
+
+    again = controller.plan_ju_import(ju_dir)
+    assert len(again.plan.add) == 0
+    assert again.plan.has_changes is False
+
+
+def test_gui_controller_ju_plan_uses_project_json_on_disk(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("一発話目\n", encoding="utf-8")
+    project_dir = tmp_path / "project"
+    ju_dir = _ju_export(tmp_path / "ju", ["a1", "a2"])
+    controller = GuiController(clock=FakeClock(), audio_device=FakeAudioDevice([_pcm(1.0)]))
+    controller.create_project_from_script(project_dir, script_file)
+
+    # Simulate a CLI import of a1 while the GUI is open.
+    repo = JuImportRepository()
+    disk = ScriptRepository().load_project(project_dir)
+    first_only = _ju_export(tmp_path / "ju_first", ["a1"])
+    repo.apply(project_dir, disk, repo.prepare(disk, first_only), "2026-12-15T00:00:00+09:00")
+
+    request = controller.plan_ju_import(ju_dir)
+    assert [ju.ju_id for ju in request.plan.add] == ["a2"]
+    result = controller.apply_ju_import(request)
+    assert [u.source_id for u in result.utterances] == [None, "ju:a1", "ju:a2"]
+
+
+def test_gui_controller_ju_apply_rejects_project_changed_after_plan(tmp_path: Path) -> None:
+    script_file = tmp_path / "script.txt"
+    script_file.write_text("一発話目\n", encoding="utf-8")
+    project_dir = tmp_path / "project"
+    ju_dir = _ju_export(tmp_path / "ju", ["a1"])
+    controller = GuiController(clock=FakeClock(), audio_device=FakeAudioDevice([_pcm(1.0)]))
+    controller.create_project_from_script(project_dir, script_file)
+
+    request = controller.plan_ju_import(ju_dir)
+    controller.skip_selected()
+    with pytest.raises(ValidationError):
+        controller.apply_ju_import(request)
+    assert controller.is_busy is False
+    project = controller.project
+    assert project is not None
+    assert len(project.utterances) == 1
+
+
+def test_gui_controller_creates_project_from_ju_and_opens_it(tmp_path: Path) -> None:
+    ju_dir = _ju_export(tmp_path / "ju", ["a1", "a2", "a3"])
+    project_dir = tmp_path / "from_ju"
+    logs: list[str] = []
+    controller = GuiController(
+        clock=FakeClock(), audio_device=FakeAudioDevice([_pcm(1.0)]), on_log=logs.append
+    )
+
+    project = controller.create_project_from_ju(project_dir, ju_dir, "ju-demo", "ja")
+
+    assert controller.project is project
+    assert controller.project_dir == project_dir
+    assert project.project_name == "ju-demo"
+    assert [u.source_id for u in project.utterances] == ["ju:a1", "ju:a2", "ju:a3"]
+    assert controller.selected_utterance_id == "001"
+    assert controller.is_busy is False
+    saved = json.loads((project_dir / "project.json").read_text("utf-8"))
+    assert len(saved["utterances"]) == 3
+    assert any("from ju" in line for line in logs)
+
+
+def test_gui_controller_new_project_from_ju_rejects_non_empty_dir(tmp_path: Path) -> None:
+    ju_dir = _ju_export(tmp_path / "ju", ["a1"])
+    project_dir = tmp_path / "busy_dir"
+    project_dir.mkdir()
+    (project_dir / "keep.txt").write_text("x", encoding="utf-8")
+    controller = GuiController(clock=FakeClock(), audio_device=FakeAudioDevice([_pcm(1.0)]))
+
+    with pytest.raises(ValidationError, match="not empty"):
+        controller.plan_new_project_from_ju(project_dir, ju_dir, "demo")
+    assert controller.project is None
+    assert controller.is_busy is False
