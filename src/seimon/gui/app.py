@@ -1,5 +1,6 @@
 """tkinter desktop GUI Presentation layer for seimon (no WebView, no business logic)."""
 
+import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -24,6 +25,9 @@ _STATUS_LABELS: dict[UtteranceStatus, str] = {
     UtteranceStatus.SKIPPED: "スキップ",
 }
 
+
+_WINDOW_ICON_PATH = Path(__file__).parent / "assets" / "seimon.ico"
+_APP_USER_MODEL_ID = "seimon.gui"
 
 _DEFAULT_DEVICE_LABEL = "既定（システム標準）"
 
@@ -1399,6 +1403,20 @@ class SeimonApp:
         self._root.destroy()
 
 
+def _set_app_user_model_id() -> None:
+    """Show seimon's own icon in the Windows taskbar instead of pythonw.exe's."""
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(_APP_USER_MODEL_ID)
+
+
+def _set_window_icon(root: Any) -> None:
+    """Apply the icon to the root window and its dialogs (.ico is Windows only)."""
+    if sys.platform == "win32":
+        root.iconbitmap(default=str(_WINDOW_ICON_PATH))
+
+
 def launch_gui(
     project_dir: Path | None = None,
     *,
@@ -1410,8 +1428,10 @@ def launch_gui(
     except ImportError as exc:
         raise SeimonError(f"tkinter is not available in this Python environment: {exc}") from exc
 
+    _set_app_user_model_id()
     try:
         root = tk.Tk()
+        _set_window_icon(root)
     except tk.TclError as exc:
         raise SeimonError(f"Failed to initialize GUI display: {exc}") from exc
 
